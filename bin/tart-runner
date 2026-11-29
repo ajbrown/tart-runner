@@ -1,6 +1,6 @@
 #!/bin/bash
 # tart-runner: run ephemeral GitHub Actions runners in throwaway Tart VMs, one independent loop per org/repo.
-# One VM per job: clone -> boot -> register --ephemeral -> run one job -> delete -> repeat.
+# Each org runs N workers; each worker loops: clone -> boot -> register --ephemeral -> run one job -> delete.
 set -uo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -9,8 +9,9 @@ CONF="${TART_RUNNER_CONFIG:-$HOME/.config/tart-runner/config}"
 TARGETS="org:your-org"                    # space-separated: org:<name> or repo:<owner>/<name>
 LABELS="laptop"
 IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
-CPU=8                                     # per VM; each enabled org keeps one VM up
-MEMORY_MB=16384
+RUNNERS=1                                 # concurrent runners (VMs) per org; override one org with RUNNERS_<org>=N
+CPU=8                                     # per VM
+MEMORY_MB=16384                           # per VM
 TARGET=""
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$TARGET" ] && TARGETS="$TARGET"     # old single-target configs
@@ -37,17 +38,18 @@ select_target() { # accepts "org:x", "repo:o/r", or the short slug ("x", "o-r")
   LABEL_ID="org.tart-runner.$SLUG"
   PLIST="$HOME/Library/LaunchAgents/$LABEL_ID.plist"
   TSTATE="$STATE/$SLUG"; mkdir -p "$TSTATE"
+  local v="RUNNERS_${SLUG//[-.]/_}"; COUNT="${!v:-$RUNNERS}"
+  [[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || { echo "$SLUG: runner count must be a positive integer, got '$COUNT'" >&2; exit 2; }
 }
 slug_of() { local s="${1#*:}"; echo "${s//\//-}"; }
 
-log() { echo "$(date '+%F %T') [${SLUG:-?}] $*"; }
-current_vm() { cat "$TSTATE/vm" 2>/dev/null; }
+log() { echo "$(date '+%F %T') [${SLUG:-?}${WORKER:+#$WORKER}] $*"; }
+all_vms() { cat "$TSTATE"/vm "$TSTATE"/vm.* 2>/dev/null; }   # plain "vm" is the pre-multi-runner state file
 loaded() { launchctl print "gui/$UID/$LABEL_ID" >/dev/null 2>&1; }
 pid() { launchctl print "gui/$UID/$LABEL_ID" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
 
-gh_runner() { # JSON of this target's GitHub runner named $1, or empty
-  gh api "$API/actions/runners?per_page=100" --jq ".runners[] | select(.name==\"$1\")" 2>/dev/null
-}
+gh_runners() { gh api "$API/actions/runners?per_page=100" --jq '.runners' 2>/dev/null || echo '[]'; }
+gh_runner() { gh_runners | jq -c --arg n "$1" '.[] | select(.name==$n)'; }
 
 deregister() { # remove a runner by name (an ephemeral runner that never got a job lingers otherwise)
   local id; id=$(gh_runner "$1" | jq -r '.id // empty')
@@ -59,7 +61,7 @@ destroy_vm() {
   tart stop --timeout 5 "$vm" >/dev/null 2>&1
   tart delete "$vm" >/dev/null 2>&1
   deregister "$vm"
-  rm -f "$TSTATE/vm"
+  [ -n "${VMFILE:-}" ] && rm -f "$VMFILE"
   log "destroyed $vm"
 }
 
@@ -67,17 +69,21 @@ nap() { sleep "$1" & wait $!; }  # interruptible, so stop never waits on a sleep
 bg() { "$@" & wait $!; }       # same for long commands (clone/pull); the trap kills them via jobs -p
 wait_exec() { for _ in $(seq 60); do tart exec "$1" true >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 
-# --- shared base VM, guarded by a lock so two org loops never rebuild/clone it at once ---
+# --- shared base VM, guarded by a lock so no two workers rebuild/clone it at once ---
+# Workers are separate processes (not subshells), so $$ is unique per worker; macOS bash 3.2 has no $BASHPID.
 LOCK="$STATE/base.lock"
 lock_base() {
   until mkdir "$LOCK" 2>/dev/null; do
     local owner; owner=$(cat "$LOCK/pid" 2>/dev/null)
-    [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && rm -rf "$LOCK" && continue   # stale
+    [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && rm -rf "$LOCK" && continue   # owner died
+    # no pid after a minute: the owner died between mkdir and writing it
+    [ -z "$owner" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$LOCK" && continue
     nap 2
   done
-  echo $$ > "$LOCK/pid"
+  echo "$$" > "$LOCK/pid"
 }
-unlock_base() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"; }
+owns_lock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; }
+unlock_base() { owns_lock && rm -rf "$LOCK"; }
 
 ensure_base() { # local copy of $IMAGE with the latest actions/runner; GitHub refuses runners that fall too far behind
   local want have; want=$(gh api repos/actions/runner/releases/latest --jq '.tag_name | ltrimstr("v")' 2>/dev/null)
@@ -100,47 +106,62 @@ ensure_base() { # local copy of $IMAGE with the latest actions/runner; GitHub re
   log "base ready: runner $want"
 }
 
-on_term() {
-  log "stopping"
+draining() { [ -f "$TSTATE/drain" ]; }
+
+worker_term() {
   kill $(jobs -p) 2>/dev/null
-  destroy_vm "$(current_vm)"
-  [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && tart stop --timeout 5 "$BASE" >/dev/null 2>&1
+  destroy_vm "$(cat "$VMFILE" 2>/dev/null)"
+  owns_lock && tart stop --timeout 5 "$BASE" >/dev/null 2>&1
   unlock_base
   exit 0
 }
 
-cmd_loop() { # run by launchd; never call directly
-  trap on_term TERM INT
-  destroy_vm "$(current_vm)"   # leftover from a crash or reboot
-  rm -f "$TSTATE/drain"
-  log "loop up: target=$TARGET labels=$LABELS image=$IMAGE"
+worker() { # one runner slot; exits 0 when the org is draining
+  WORKER="$1"; VMFILE="$TSTATE/vm.$1"
+  trap worker_term TERM INT
   while :; do
-    local vm="laptop-$SLUG-$(date +%s)"
+    draining && { log "drained"; exit 0; }
+    local vm="laptop-$SLUG-$WORKER-$(date +%s)"
     lock_base
     ensure_base || { unlock_base; nap 60; continue; }
-    echo "$vm" > "$TSTATE/vm"
+    echo "$vm" > "$VMFILE"
     log "cloning $vm"
     bg tart clone "$BASE" "$vm"; local rc=$?
     unlock_base
-    [ $rc -ne 0 ] && { log "clone failed"; rm -f "$TSTATE/vm"; nap 30; continue; }
+    [ $rc -ne 0 ] && { log "clone failed"; rm -f "$VMFILE"; nap 30; continue; }
     tart set "$vm" --cpu "$CPU" --memory "$MEMORY_MB"
     tart run "$vm" --no-graphics >/dev/null 2>&1 &
     wait_exec "$vm" || { log "VM never came up"; destroy_vm "$vm"; nap 30; continue; }
+    draining && { destroy_vm "$vm"; continue; }   # don't register a runner we are about to stop
 
     local token; token=$(gh api -X POST "$API/actions/runners/registration-token" --jq .token) \
       || { log "could not get registration token"; destroy_vm "$vm"; nap 60; continue; }
     log "registering $vm"
     # `&` keeps the trap responsive; tart exec ends when the ephemeral runner finishes its one job.
     tart exec "$vm" bash -lc "cd ~/actions-runner && ./config.sh --unattended --ephemeral --disableupdate \
-      --url '$URL' --token '$token' --name '$vm' --labels '$LABELS' --replace >/dev/null && ./run.sh" &
+      --url '$URL' --token '$token' --name '$vm' --labels '$LABELS' --replace >/dev/null && ./run.sh" 2>&1 \
+      | tee "$TSTATE/out.$WORKER" &
     local t0=$SECONDS; wait $!
     local took=$((SECONDS - t0))
     log "job done on $vm (${took}s)"
     destroy_vm "$vm"
-    # shortcut: a runner that exits within 20s almost always failed to connect; back off instead of churning VMs
-    [ "$took" -lt 20 ] && { log "runner exited fast; backing off 60s"; nap 60; }
-    [ -f "$TSTATE/drain" ] && { rm -f "$TSTATE/drain"; log "drained, exiting"; exit 0; }
+    # a runner that exits fast without ever running a job failed to connect; back off instead of churning VMs
+    if [ "$took" -lt 20 ] && ! grep -q "Running job" "$TSTATE/out.$WORKER" && ! draining; then
+      log "runner exited without a job; backing off 60s"; nap 60
+    fi
   done
+}
+
+cmd_loop() { # run by launchd; never call directly
+  local i vm pids=()
+  for vm in $(all_vms); do destroy_vm "$vm"; done   # leftovers from a crash or reboot
+  rm -f "$TSTATE"/vm "$TSTATE"/vm.* "$TSTATE/drain"
+  log "loop up: target=$TARGET runners=$COUNT labels=$LABELS image=$IMAGE"
+  for i in $(seq "$COUNT"); do "$SELF" worker "$TARGET" "$i" & pids+=($!); done
+  trap 'log "stopping"; kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 0' TERM INT
+  wait            # returns once every worker has exited (a drain)
+  rm -f "$TSTATE/drain"; log "all runners drained, exiting"
+  exit 0
 }
 
 write_plist() {
@@ -152,7 +173,7 @@ write_plist() {
   <key>ProgramArguments</key><array><string>$SELF</string><string>loop</string><string>$TARGET</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ExitTimeOut</key><integer>60</integer>
+  <key>ExitTimeOut</key><integer>90</integer>
   <key>StandardOutPath</key><string>$LOG</string>
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
@@ -168,15 +189,22 @@ cmd_start() {
     write_plist
     launchctl bootstrap "gui/$UID" "$PLIST"
   fi
-  echo "$SLUG: started"
+  echo "$SLUG: started ($COUNT runner$([ "$COUNT" -gt 1 ] && echo s))"
 }
 
-cmd_stop() { # default: let a running job finish; --now: kill it
+cmd_stop() { # default: running jobs finish, idle runners stop now; --now: kill everything
   loaded || { echo "$SLUG: not running"; return; }
-  local vm busy; vm=$(current_vm)
-  busy=$([ -n "$vm" ] && gh_runner "$vm" | jq -r '.busy // false')
-  if [ "${1:-}" != "--now" ] && [ "$busy" = "true" ]; then
-    touch "$TSTATE/drain"; echo "$SLUG: draining, will stop after the current job on $vm"
+  local runners vm busy=0
+  runners=$(gh_runners)
+  for vm in $(all_vms); do
+    [ "$(jq -r --arg n "$vm" '.[] | select(.name==$n) | .busy' <<<"$runners")" = "true" ] && busy=$((busy + 1))
+  done
+  if [ "${1:-}" != "--now" ] && [ "$busy" -gt 0 ]; then
+    touch "$TSTATE/drain"
+    for vm in $(all_vms); do   # idle or booting runners stop now; their workers see the drain flag and exit
+      [ "$(jq -r --arg n "$vm" '.[] | select(.name==$n) | .busy' <<<"$runners")" = "true" ] || destroy_vm "$vm"
+    done
+    echo "$SLUG: draining, will stop after $busy running job$([ $busy -gt 1 ] && echo s)"
   else
     rm -f "$TSTATE/drain"
     launchctl bootout "gui/$UID/$LABEL_ID" 2>/dev/null
@@ -185,29 +213,29 @@ cmd_stop() { # default: let a running job finish; --now: kill it
 }
 
 status_json() { # one target
-  local state vm="" gh="" ghs="offline" busy="false"
-  if ! loaded || [ -z "$(pid)" ]; then state="stopped"; rm -f "$TSTATE/vm"
+  local state vms="[]"
+  if ! loaded || [ -z "$(pid)" ]; then state="stopped"; rm -f "$TSTATE"/vm "$TSTATE"/vm.*
   else
-    vm=$(current_vm)
-    [ -n "$vm" ] && gh=$(gh_runner "$vm")
-    [ -n "$gh" ] && { ghs=$(jq -r .status <<<"$gh"); busy=$(jq -r .busy <<<"$gh"); }
+    vms=$(gh_runners | jq -c --argjson names "$(all_vms | jq -R . | jq -sc .)" '
+      [ $names[] as $n | (map(select(.name==$n))[0]) as $r
+        | {vm:$n, state:(if $r == null or $r.status != "online" then "starting" elif $r.busy then "busy" else "idle" end)} ]')
     if [ -f "$TSTATE/drain" ]; then state="draining"
-    elif [ "$busy" = "true" ]; then state="busy"
-    elif [ "$ghs" = "online" ]; then state="idle"
-    else state="starting"; fi
+    else state=$(jq -r 'map(.state) as $s | if ($s|index("busy")) then "busy" elif ($s|index("idle")) then "idle" else "starting" end' <<<"$vms"); fi
   fi
-  jq -nc --arg slug "$SLUG" --arg target "$TARGET" --arg state "$state" --arg vm "$vm" \
-    --arg labels "$LABELS" --arg gh "$ghs" --argjson busy "$busy" \
-    '{name:$slug, target:$target, state:$state, vm:$vm, labels:$labels, github_status:$gh, busy:$busy}'
+  jq -nc --arg slug "$SLUG" --arg target "$TARGET" --arg state "$state" --arg labels "$LABELS" \
+    --argjson count "$COUNT" --argjson vms "$vms" \
+    '{name:$slug, target:$target, state:$state, labels:$labels, runners:$count,
+      busy_count:($vms|map(select(.state=="busy"))|length), vms:$vms,
+      vm:($vms[0].vm // ""), busy:($vms|any(.state=="busy"))}'
 }
 
 # --- dispatch: commands take an optional target (default: all configured targets) ---
 cmd="${1:-status}"; shift || true
 now=""; picked=()
 for a in "$@"; do case "$a" in --now) now="--now" ;; --json) json=1 ;; all) ;; *) picked+=("$a") ;; esac; done
-[[ " $TARGETS " == *" org:your-org "* ]] && [ "$cmd" != logs ] && { echo "set TARGETS in $CONF first (still the org:your-org placeholder)" >&2; exit 2; }
+[[ " $TARGETS " == *" org:your-org "* ]] && [ "$cmd" != logs ] && [ "$cmd" != worker ] && { echo "set TARGETS in $CONF first (still the org:your-org placeholder)" >&2; exit 2; }
 [ ${#picked[@]} -eq 0 ] && picked=($TARGETS)
-[ "$cmd" != logs ] && for t in "${picked[@]}"; do select_target "$t"; done   # fail fast on unknown names
+case "$cmd" in start|stop|status) for t in "${picked[@]}"; do select_target "$t"; done ;; esac   # fail fast on unknown names
 
 case "$cmd" in
   start)  for t in "${picked[@]}"; do select_target "$t"; cmd_start; done ;;
@@ -215,9 +243,10 @@ case "$cmd" in
   status)
     all=$(for t in "${picked[@]}"; do select_target "$t"; status_json; done | jq -sc .)
     if [ -n "${json:-}" ]; then echo "$all"
-    else jq -r '.[] | "\(.name): \(.state)\(if .vm != "" then "  vm=\(.vm)" else "" end)  github=\(.github_status)  labels=\(.labels)"' <<<"$all"; fi ;;
+    else jq -r '.[] | "\(.name): \(.state)  \(.busy_count)/\(.runners) busy\(if (.vms|length) > 0 then "  vms=" + (.vms|map("\(.vm)(\(.state))")|join(",")) else "" end)  labels=\(.labels)"' <<<"$all"; fi ;;
   logs)   n=50; [ ${#picked[@]} -gt 0 ] && [[ "${picked[0]}" =~ ^[0-9]+$ ]] && n="${picked[0]}"
           tail -n "$n" "$LOG" 2>/dev/null ;;
   loop)   select_target "${picked[0]}"; cmd_loop ;;
+  worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
   *) echo "usage: tart-runner start [org] | stop [org] [--now] | status [org] [--json] | logs [lines]   (org defaults to all)" >&2; exit 2 ;;
 esac

@@ -5,8 +5,10 @@ let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent
 
 struct Target: Decodable, Identifiable {
     let name: String, target: String, state: String, vm: String, labels: String
+    let runners: Int, busy_count: Int
     var id: String { name }
     var running: Bool { state != "stopped" }
+    var summary: String { running ? "\(state) (\(busy_count)/\(runners) busy)" : "\(state) (\(runners) runner\(runners == 1 ? "" : "s"))" }
 }
 
 @MainActor final class Model: ObservableObject {
@@ -67,11 +69,11 @@ struct Target: Decodable, Identifiable {
     var body: some Scene {
         MenuBarExtra {
             ForEach(model.targets) { t in
-                Toggle("\(t.name): \(t.state)\(model.working.contains(t.name) ? " …" : "")",
+                Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
                        isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
                     .disabled(model.working.contains(t.name) || t.state == "draining")
                 if t.state == "draining" || t.state == "busy" {
-                    Button("    Force stop \(t.name) (fails the running job)") { model.act(t.name, ["stop", t.name, "--now"]) }
+                    Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
                 }
             }
             if let e = model.error { Text(e).lineLimit(3) }

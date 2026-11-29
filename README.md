@@ -10,11 +10,20 @@ Three ways to control it, all backed by the same CLI:
 | `TartRunner.app` | Menu bar icon: an on/off toggle and state for each org, Force stop, Stop all now, Open Log |
 | `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_logs {lines}` |
 
-Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop and VM:
+Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop:
 
 ```bash
 TARGETS="org:my-org org:another-org repo:me/side-project"
 ```
+
+To run more than one job at a time, set how many runners (VMs) each org keeps up. Set it for every org, or override one org, where `-` and `.` in its name become `_`:
+
+```bash
+RUNNERS=1               # default for every org
+RUNNERS_my_org=3        # my-org runs up to 3 jobs at once
+```
+
+Restart that org (toggle it off and on, or `tart-runner stop my-org && tart-runner start my-org`) to apply a new count.
 
 ## Install
 
@@ -70,7 +79,7 @@ jobs:
 
 ## Limits
 
-- Each enabled org keeps one VM up (`CPU`/`MEMORY_MB` each) and runs one job at a time.
+- Each enabled org keeps `RUNNERS` VMs up (`CPU`/`MEMORY_MB` each, even when idle), one job per VM. VMs can share CPU, but memory adds up fast, so keep the total `RUNNERS × MEMORY_MB` across enabled orgs well under your RAM.
 - Closing the lid pauses the VM. A job running at that moment will probably be marked lost by GitHub.
 
 ## License
