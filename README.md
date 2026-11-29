@@ -6,8 +6,8 @@ Three ways to control it, all backed by the same CLI:
 
 | Front end | What |
 |---|---|
-| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `logs [n]`. Leave out the org to act on all of them. |
-| `TartRunner.app` | Menu bar icon: for each org, an on/off toggle with its state, a Runners picker (1–6) and Force stop; plus Stop all now and Open Log |
+| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `logs [n]`. Leave out the org to act on all of them. Setup: `doctor`, `install-deps`, `gh-login`, `init <targets>`, `link`, `install-rosetta`. |
+| `TartRunner.app` | Menu bar icon: for each org, an on/off toggle with its state, a Runners picker (1–6) and Force stop; plus Start all, Stop all now, Set Up… and Open Log |
 | `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_logs {lines}` |
 
 Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop:
@@ -29,23 +29,41 @@ Or change the runner count while it runs: pick a count in the menu bar, run `tar
 
 ## Install
 
+Requires an Apple silicon Mac with macOS 13 or later.
+
+1. Download `TartRunner-<version>.zip` from [Releases](https://github.com/ajbrown/tart-runner/releases), unzip it, and move **TartRunner.app** to **Applications**.
+2. Open it. Release builds aren't notarized yet, so macOS blocks the first launch. Open **System Settings → Privacy & Security**, click **Open Anyway** next to TartRunner, and open it again. Or run `xattr -dr com.apple.quarantine /Applications/TartRunner.app` once.
+3. The **Set Up Tart Runner** window opens and walks you through the rest:
+   - **Install** Tart, the GitHub CLI and jq. It uses Homebrew if you have it (it trusts only the `cirruslabs/cli/tart` formula). Otherwise it downloads the official releases into `~/.local/bin`, checks their published SHA-256 checksums, and checks that `tart.app` is signed by Cirrus Labs.
+   - **Sign in** to GitHub (in Terminal, through your browser) with the `admin:org` scope, which is needed to register org runners.
+   - Enter the **orgs to serve**, optionally install **Rosetta** for x86-64 jobs, and add the `tart-runner` command to your PATH.
+4. Turn orgs on from the menu bar icon. The first start downloads the runner VM image (about 11 GB) and builds a base VM.
+
+To launch the app at login, add it under System Settings → General → Login Items. You can reopen setup any time from **Set Up…** in the menu, or check from a terminal with `tart-runner doctor`.
+
+The whole setup also works without the app:
+
 ```bash
-./install.sh                       # links CLI to ~/.local/bin, builds ~/Applications/TartRunner.app
-$EDITOR ~/.config/tart-runner/config
-open ~/Applications/TartRunner.app
+tart-runner install-deps        # TART_RUNNER_NO_BREW=1 to skip Homebrew
+tart-runner gh-login
+tart-runner init org:my-org org:other-org
+tart-runner start
 ```
 
-Requires `tart`, `gh` (logged in with `admin:org` for org runners, or `repo` for repo runners), `jq` and Xcode command line tools. The first start pulls the image if it isn't cached locally (several GB).
+### From source
 
-To launch the menu bar app at login, add it under System Settings → General → Login Items.
+```bash
+./install.sh                    # builds ~/Applications/TartRunner.app, links this checkout's CLI to ~/.local/bin
+scripts/build-app.sh --zip 1.2.3   # release build: dist/TartRunner-1.2.3.zip and its .sha256
+```
 
 ## MCP (Orca bots / Claude Code)
 
 ```bash
-claude mcp add --scope user tart-runner -- /usr/bin/python3 /path/to/tart-runner/mcp/server.py
+claude mcp add --scope user tart-runner -- /usr/bin/python3 /Applications/TartRunner.app/Contents/Resources/mcp/server.py
 ```
 
-Any MCP client works the same way: it's a stdio server that uses only the Python standard library.
+The setup window shows this command with the right path, plus a Copy button. Any MCP client works the same way: it's a stdio server that uses only the Python standard library. From a source checkout, use `mcp/server.py` instead.
 
 ## How it works
 

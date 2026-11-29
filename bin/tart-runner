@@ -2,7 +2,7 @@
 # tart-runner: run ephemeral GitHub Actions runners in throwaway Tart VMs, one independent loop per org/repo.
 # Each org runs N workers; each worker loops: clone -> boot -> register --ephemeral -> run one job -> delete.
 set -uo pipefail
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # ~/.local/bin: tools install-deps put there
 
 CONF="${TART_RUNNER_CONFIG:-$HOME/.config/tart-runner/config}"
 # Defaults; override in $CONF (plain shell assignments).
@@ -275,8 +275,163 @@ status_json() { # one target
       vm:($vms[0].vm // ""), busy:($vms|any(.state=="busy"))}'
 }
 
+# --- setup: doctor, install-deps, init, link, gh-login. Runs before tart/gh/jq exist, so no jq here ---
+LOCAL_BIN="$HOME/.local/bin"
+TART_TEAM_ID="9M2P8L4D89"   # Cirrus Labs' Developer ID team; a downloaded tart.app must be signed by it
+
+latest_tag() { # latest release tag of owner/repo via the /releases/latest redirect (no API token, no jq)
+  curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" | sed 's#.*/tag/##'
+}
+verify_sha() { # <file> <checksum list>: the file's sha256 must be listed next to its name
+  local sum; sum=$(shasum -a 256 "$1" | awk '{print $1}')
+  grep -qE "^$sum[[:space:]]+\*?$(basename "$1")\$" "$2"
+}
+fetch() { curl -fsSL --retry 3 -o "$1" "$2"; }
+
+install_tart_direct() {
+  local tag tmp; tag=$(latest_tag cirruslabs/tart) && [ -n "$tag" ] || { echo "tart: cannot find the latest release"; return 1; }
+  tmp=$(mktemp -d)
+  if ! { fetch "$tmp/tart.tar.gz" "https://github.com/cirruslabs/tart/releases/download/$tag/tart.tar.gz" &&
+         fetch "$tmp/sums" "https://github.com/cirruslabs/tart/releases/download/$tag/tart_${tag}_checksums.txt" &&
+         verify_sha "$tmp/tart.tar.gz" "$tmp/sums"; }; then
+    echo "tart: download or checksum check failed"; rm -rf "$tmp"; return 1
+  fi
+  tar -xzf "$tmp/tart.tar.gz" -C "$tmp"
+  local sig; sig=$(codesign -dv "$tmp/tart.app" 2>&1)   # captured, not piped: grep -q + pipefail fails at random on SIGPIPE
+  if ! codesign --verify --deep --strict "$tmp/tart.app" 2>/dev/null || [[ "$sig" != *"TeamIdentifier=$TART_TEAM_ID"* ]]; then
+    echo "tart: signature check failed, not installing"; rm -rf "$tmp"; return 1
+  fi
+  mkdir -p "$HOME/Applications" "$LOCAL_BIN"
+  rm -rf "$HOME/Applications/tart.app" && mv "$tmp/tart.app" "$HOME/Applications/tart.app" && rm -rf "$tmp"
+  # a wrapper (not a symlink) so tart runs from inside its signed bundle, as Homebrew's formula does
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$HOME/Applications/tart.app/Contents/MacOS/tart" > "$LOCAL_BIN/tart"
+  chmod 755 "$LOCAL_BIN/tart"; echo "tart $tag installed (~/Applications/tart.app)"
+}
+
+install_gh_direct() {
+  local tag v a tmp; tag=$(latest_tag cli/cli) && [ -n "$tag" ] || { echo "gh: cannot find the latest release"; return 1; }
+  v=${tag#v}; a="gh_${v}_macOS_arm64.zip"; tmp=$(mktemp -d)
+  if ! { fetch "$tmp/$a" "https://github.com/cli/cli/releases/download/$tag/$a" &&
+         fetch "$tmp/sums" "https://github.com/cli/cli/releases/download/$tag/gh_${v}_checksums.txt" &&
+         verify_sha "$tmp/$a" "$tmp/sums"; }; then
+    echo "gh: download or checksum check failed"; rm -rf "$tmp"; return 1
+  fi
+  (cd "$tmp" && unzip -q "$a") && mkdir -p "$LOCAL_BIN" && cp "$tmp/gh_${v}_macOS_arm64/bin/gh" "$LOCAL_BIN/gh" &&
+    chmod 755 "$LOCAL_BIN/gh" && rm -rf "$tmp" && echo "gh $v installed (~/.local/bin/gh)"
+}
+
+install_jq_direct() { # macOS 15+ ships /usr/bin/jq; this is for older systems
+  local tag tmp; tag=$(latest_tag jqlang/jq) && [ -n "$tag" ] || { echo "jq: cannot find the latest release"; return 1; }
+  tmp=$(mktemp -d)
+  if ! { fetch "$tmp/jq-macos-arm64" "https://github.com/jqlang/jq/releases/download/$tag/jq-macos-arm64" &&
+         fetch "$tmp/sums" "https://github.com/jqlang/jq/releases/download/$tag/sha256sum.txt" &&
+         verify_sha "$tmp/jq-macos-arm64" "$tmp/sums"; }; then
+    echo "jq: download or checksum check failed"; rm -rf "$tmp"; return 1
+  fi
+  mkdir -p "$LOCAL_BIN" && mv "$tmp/jq-macos-arm64" "$LOCAL_BIN/jq" && chmod 755 "$LOCAL_BIN/jq" && rm -rf "$tmp" &&
+    echo "jq ${tag#jq-} installed (~/.local/bin/jq)"
+}
+
+cmd_install_deps() { # Homebrew when it's set up, otherwise verified downloads into ~/.local/bin
+  local brew="" dep rc=0
+  if [ -z "${TART_RUNNER_NO_BREW:-}" ]; then   # TART_RUNNER_NO_BREW=1: always use direct downloads
+    brew=$(command -v brew || true); [ -z "$brew" ] && [ -x /opt/homebrew/bin/brew ] && brew=/opt/homebrew/bin/brew
+  fi
+  echo "installing with ${brew:+Homebrew ($brew)}${brew:-direct downloads into ~/.local/bin}"
+  for dep in tart gh jq; do
+    if command -v "$dep" >/dev/null 2>&1; then echo "$dep: already installed"; continue; fi
+    if [ -n "$brew" ]; then
+      case "$dep" in
+        # tart isn't in homebrew-core; Homebrew 7+ needs a third-party formula trusted first (older versions lack `trust`)
+        tart) "$brew" trust --formula cirruslabs/cli/tart >/dev/null 2>&1 || true
+              "$brew" install cirruslabs/cli/tart ;;
+        *)    "$brew" install "$dep" ;;
+      esac || rc=1
+    else
+      "install_${dep}_direct" || rc=1
+    fi
+  done
+  return $rc
+}
+
+needed_scopes() { # org runners need admin:org; repo runners need repo
+  local s="admin:org"; case " $TARGETS " in *" repo:"*) s="$s,repo" ;; esac; echo "$s"
+}
+cmd_gh_login() {
+  command -v gh >/dev/null || { echo "gh is not installed; run: tart-runner install-deps" >&2; return 1; }
+  if gh auth status -h github.com >/dev/null 2>&1; then gh auth refresh -h github.com -s "$(needed_scopes)"
+  else gh auth login -h github.com -p https -w -s "$(needed_scopes)"; fi
+}
+
+cmd_init() { # tart-runner init org:<name> [repo:<owner>/<name> ...]
+  local t; [ $# -gt 0 ] || { echo "usage: tart-runner init org:<name> [org:<name> | repo:<owner>/<name> ...]" >&2; return 2; }
+  for t in "$@"; do
+    [[ "$t" =~ ^(org:[A-Za-z0-9._-]+|repo:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$ ]] ||
+      { echo "bad target '$t' (want org:<name> or repo:<owner>/<name>)" >&2; return 2; }
+  done
+  mkdir -p "$(dirname "$CONF")"
+  [ -f "$CONF" ] || cp "$(dirname "$SELF")/../config.example" "$CONF" 2>/dev/null || : > "$CONF"
+  if grep -q '^TARGETS=' "$CONF"; then sed -i '' "s#^TARGETS=[^ #]*#TARGETS=\"$*\"#" "$CONF"
+  else echo "TARGETS=\"$*\"" >> "$CONF"; fi
+  echo "wrote TARGETS=\"$*\" to $CONF"
+}
+
+cmd_link() {
+  mkdir -p "$LOCAL_BIN" && ln -sf "$SELF" "$LOCAL_BIN/tart-runner" && echo "linked $LOCAL_BIN/tart-runner -> $SELF"
+  case ":$PATH:" in *":$LOCAL_BIN:"*) ;; *) echo "add $LOCAL_BIN to your PATH to use it from a terminal" ;; esac
+}
+
+json_str() { local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; printf '"%s"' "$v"; }
+DOCTOR=()
+check() { # <id> <ok:0|1> <required:0|1> <title> <detail>
+  DOCTOR+=("{\"id\":$(json_str "$1"),\"ok\":$([ "$2" = 1 ] && echo true || echo false),\"required\":$([ "$3" = 1 ] && echo true || echo false),\"title\":$(json_str "$4"),\"detail\":$(json_str "$5")}")
+  [ -n "${json:-}" ] || printf '%-8s %-24s %s\n' "$([ "$2" = 1 ] && echo ok || { [ "$3" = 1 ] && echo MISSING || echo optional; })" "$4" "$5"
+}
+cmd_doctor() {
+  local v major ok scopes need s missing
+  v=$(sw_vers -productVersion); major=${v%%.*}
+  [ "$(uname -m)" = arm64 ] && [ "$major" -ge 13 ] && ok=1 || ok=0
+  check host "$ok" 1 "Apple silicon, macOS 13+" "$(uname -m), macOS $v"
+  for d in tart gh jq; do
+    if command -v "$d" >/dev/null 2>&1; then check "$d" 1 1 "$d" "$(command -v "$d")"
+    else check "$d" 0 1 "$d" "not installed (tart-runner install-deps)"; fi
+  done
+  if command -v gh >/dev/null 2>&1 && gh auth status -h github.com >/dev/null 2>&1; then
+    scopes=$(gh auth status -h github.com 2>&1 | sed -n "s/.*Token scopes: //p" | tr -d "'" | tr -d ' ')
+    need=$(needed_scopes); missing=""
+    if [ -n "$scopes" ]; then
+      for s in ${need//,/ }; do case ",$scopes," in *",$s,"*) ;; *) missing="$missing $s" ;; esac; done
+    fi
+    if [ -n "$missing" ]; then check gh_auth 0 1 "GitHub sign-in" "missing scope:$missing (tart-runner gh-login)"
+    else check gh_auth 1 1 "GitHub sign-in" "signed in${scopes:+ (scopes: $scopes)}"; fi
+  else
+    check gh_auth 0 1 "GitHub sign-in" "not signed in (tart-runner gh-login)"
+  fi
+  if [ -f "$CONF" ] && [[ " $TARGETS " != *" org:your-org "* ]] && [ -n "${TARGETS// /}" ]; then
+    check config 1 1 "Orgs to serve" "$TARGETS"
+  else
+    check config 0 1 "Orgs to serve" "none yet (tart-runner init org:<name>)"
+  fi
+  [ ${#ROSETTA_ARGS[@]} -gt 0 ] && ok=1 || ok=0
+  check rosetta "$ok" 0 "Rosetta (x86-64 jobs)" "$([ $ok = 1 ] && echo installed || echo 'not installed (tart-runner install-rosetta)')"
+  [ -e "$LOCAL_BIN/tart-runner" ] && ok=1 || ok=0
+  check cli_link "$ok" 0 "tart-runner command" "$([ $ok = 1 ] && echo "$LOCAL_BIN/tart-runner" || echo 'not on PATH (tart-runner link)')"
+  if [ -n "${json:-}" ]; then local IFS=,; echo "[${DOCTOR[*]}]"; fi
+}
+
 # --- dispatch: commands take an optional target (default: all configured targets) ---
 cmd="${1:-status}"; shift || true
+case "$cmd" in   # setup commands: work before any tool or config exists
+  doctor)          [ "${1:-}" = --json ] && json=1; cmd_doctor; exit ;;
+  install-deps)    cmd_install_deps; exit ;;
+  install-rosetta) softwareupdate --install-rosetta --agree-to-license; exit ;;
+  init)            cmd_init "$@"; exit ;;
+  link)            cmd_link; exit ;;
+  gh-login)        cmd_gh_login; exit ;;
+esac
+for d in tart gh jq; do
+  command -v "$d" >/dev/null 2>&1 || { echo "$d is not installed; run: tart-runner install-deps (or open TartRunner.app)" >&2; exit 2; }
+done
 now=""; picked=()
 for a in "$@"; do case "$a" in --now) now="--now" ;; --json) json=1 ;; all) ;; *) picked+=("$a") ;; esac; done
 [[ " $TARGETS " == *" org:your-org "* ]] && [ "$cmd" != logs ] && [ "$cmd" != worker ] && { echo "set TARGETS in $CONF first (still the org:your-org placeholder)" >&2; exit 2; }
@@ -296,5 +451,10 @@ case "$cmd" in
           select_target "${picked[0]}"; cmd_scale "${picked[1]}" ;;
   loop)   select_target "${picked[0]}"; cmd_loop ;;
   worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
-  *) echo "usage: tart-runner start [org] | stop [org] [--now] | scale <org> <count> | status [org] [--json] | logs [lines]   (org defaults to all)" >&2; exit 2 ;;
+  *) cat >&2 <<'USAGE'
+usage: tart-runner start [org] | stop [org] [--now] | scale <org> <count> | status [org] [--json] | logs [lines]
+       tart-runner doctor [--json] | install-deps | install-rosetta | gh-login | init <targets...> | link
+(org defaults to all configured orgs)
+USAGE
+     exit 2 ;;
 esac

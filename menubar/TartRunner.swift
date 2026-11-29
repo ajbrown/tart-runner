@@ -1,7 +1,31 @@
 import SwiftUI
 
 // Menu bar front end for the tart-runner CLI. All logic lives in the CLI; this just polls and calls it.
-let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/tart-runner").path
+// The CLI ships inside the app (Contents/Resources/bin); a source checkout's ~/.local/bin link is the fallback.
+let home = FileManager.default.homeDirectoryForCurrentUser
+let cli = Bundle.main.url(forResource: "tart-runner", withExtension: nil, subdirectory: "bin")?.path
+    ?? home.appendingPathComponent(".local/bin/tart-runner").path
+let mcpServer = Bundle.main.url(forResource: "server", withExtension: "py", subdirectory: "mcp")?.path
+
+func runCLI(_ args: [String], onOutput: ((String) -> Void)? = nil) -> (String, Int32) {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: cli)
+    p.arguments = args
+    p.standardOutput = pipe; p.standardError = pipe
+    var collected = Data()
+    let lock = NSLock()
+    pipe.fileHandleForReading.readabilityHandler = { h in
+        let d = h.availableData
+        guard !d.isEmpty else { return }
+        lock.lock(); collected.append(d); lock.unlock()
+        onOutput?(String(decoding: d, as: UTF8.self))
+    }
+    do { try p.run() } catch { return ("cannot run \(cli): \(error.localizedDescription)", -1) }
+    p.waitUntilExit()
+    pipe.fileHandleForReading.readabilityHandler = nil
+    lock.lock(); collected.append(pipe.fileHandleForReading.readDataToEndOfFile()); lock.unlock()
+    return (String(decoding: collected, as: UTF8.self), p.terminationStatus)
+}
 
 struct Target: Decodable, Identifiable {
     let name: String, target: String, state: String, vm: String, labels: String
@@ -21,23 +45,12 @@ struct Target: Decodable, Identifiable {
         Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in Task { @MainActor in self.refresh() } }
     }
 
-    nonisolated static func run(_ args: [String]) -> (String, Int32) {
-        let p = Process(), pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: cli)
-        p.arguments = args
-        p.standardOutput = pipe; p.standardError = pipe
-        do { try p.run() } catch { return ("cannot run \(cli): \(error.localizedDescription)", -1) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (String(decoding: data, as: UTF8.self), p.terminationStatus)
-    }
-
     func refresh() {
         Task.detached {
-            let (out, code) = Model.run(["status", "--json"])
+            let (out, code) = runCLI(["status", "--json"])
             let t = try? JSONDecoder().decode([Target].self, from: Data(out.utf8))
             await MainActor.run {
-                if let t { self.targets = t }
+                self.targets = t ?? []
                 self.error = (code == 0 && t != nil) ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
@@ -46,7 +59,7 @@ struct Target: Decodable, Identifiable {
     func act(_ key: String, _ args: [String]) {
         working.insert(key)
         Task.detached {
-            _ = Model.run(args)
+            _ = runCLI(args)
             await MainActor.run { self.working.remove(key); self.refresh() }
         }
     }
@@ -63,42 +76,275 @@ struct Target: Decodable, Identifiable {
     }
 }
 
+// MARK: - Setup
+
+struct Check: Decodable, Identifiable {
+    let id: String, ok: Bool, required: Bool, title: String, detail: String
+}
+
+@MainActor final class Setup: ObservableObject {
+    @Published var checks: [Check] = []
+    @Published var log = ""
+    @Published var busy: String?
+    @Published var orgs = ""
+
+    // The LaunchAgents point at this bundle's CLI, so the app must live somewhere stable.
+    var appPath: String { Bundle.main.bundlePath }
+    var appLocationOK: Bool {
+        !appPath.contains("/AppTranslocation/")
+            && (appPath.hasPrefix("/Applications/") || appPath.hasPrefix(home.appendingPathComponent("Applications").path + "/"))
+    }
+    var requiredOK: Bool { appLocationOK && !checks.isEmpty && checks.allSatisfy { $0.ok || !$0.required } }
+    func check(_ id: String) -> Check? { checks.first { $0.id == id } }
+    var toolsMissing: Bool { ["tart", "gh", "jq"].contains { check($0)?.ok == false } }
+
+    func refresh() {
+        Task.detached {
+            let (out, _) = runCLI(["doctor", "--json"])
+            let c = (try? JSONDecoder().decode([Check].self, from: Data(out.utf8))) ?? []
+            await MainActor.run {
+                self.checks = c
+                if self.orgs.isEmpty, let cfg = c.first(where: { $0.id == "config" }), cfg.ok { self.orgs = cfg.detail }
+            }
+        }
+    }
+
+    /// Runs a CLI command, streaming its output into the log, then re-checks.
+    func run(_ label: String, _ args: [String]) {
+        busy = label
+        log += "$ tart-runner \(args.joined(separator: " "))\n"
+        Task.detached {
+            let (_, code) = runCLI(args) { chunk in Task { @MainActor in self.log += chunk } }
+            await MainActor.run {
+                self.log += code == 0 ? "\n" : "(exit \(code))\n\n"
+                self.busy = nil
+                self.refresh()
+            }
+        }
+    }
+
+    func saveOrgs() {
+        let targets = orgs.split(whereSeparator: { $0 == " " || $0 == "," }).map { t -> String in
+            let s = String(t); return s.contains(":") ? s : "org:\(s)"   // a bare name means an org
+        }
+        guard !targets.isEmpty else { return }
+        run("Saving orgs", ["init"] + targets)
+    }
+
+    /// gh's browser sign-in is interactive, so it runs in Terminal.
+    func signIn() {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("tart-runner-github-login.command")
+        let body = """
+        #!/bin/bash
+        '\(cli.replacingOccurrences(of: "'", with: "'\\''"))' gh-login
+        echo; echo "Done. Close this window and return to Tart Runner."
+        """
+        do {
+            try body.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+            NSWorkspace.shared.open(script)
+            log += "Opened Terminal for GitHub sign-in. Click Re-check when it's done.\n"
+        } catch { log += "Could not open Terminal: \(error.localizedDescription)\n" }
+    }
+
+    func moveToApplications() {
+        let dest = URL(fileURLWithPath: "/Applications/TartRunner.app")
+        busy = "Moving"
+        Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            p.arguments = [Bundle.main.bundlePath, dest.path]
+            try? p.run(); p.waitUntilExit()
+            await MainActor.run {
+                self.busy = nil
+                if p.terminationStatus == 0 {
+                    NSWorkspace.shared.openApplication(at: dest, configuration: .init()) { _, _ in
+                        DispatchQueue.main.async { NSApplication.shared.terminate(nil) }
+                    }
+                } else {
+                    self.log += "Could not copy to /Applications. Drag Tart Runner there in Finder, then open it from there.\n"
+                }
+            }
+        }
+    }
+}
+
+struct CheckRow<Action: View>: View {
+    let ok: Bool, required: Bool, title: String, detail: String
+    @ViewBuilder let action: () -> Action
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: ok ? "checkmark.circle.fill" : (required ? "xmark.circle.fill" : "minus.circle"))
+                .foregroundStyle(ok ? .green : (required ? .red : .secondary))
+                .accessibilityLabel(ok ? "Done" : (required ? "Needs attention" : "Optional"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.medium)
+                Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+            }
+            Spacer()
+            if !ok { action() }
+        }
+    }
+}
+
+struct SetupView: View {
+    @StateObject private var s = Setup()
+    @Environment(\.dismiss) private var dismiss
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Set up Tart Runner").font(.title2).bold()
+            Text("Runs GitHub Actions jobs on this Mac in throwaway Tart VMs. Fix each item below; anything missing can be installed from here.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    CheckRow(ok: s.appLocationOK, required: true, title: "App location",
+                             detail: s.appLocationOK ? s.appPath : "Run Tart Runner from Applications so its background runners keep working.") {
+                        Button("Move to Applications") { s.moveToApplications() }
+                    }
+                    if let host = s.check("host") {
+                        CheckRow(ok: host.ok, required: true, title: host.title, detail: host.detail) { EmptyView() }
+                    }
+                    let tools = ["tart", "gh", "jq"].compactMap { s.check($0) }
+                    CheckRow(ok: !s.toolsMissing && !tools.isEmpty, required: true, title: "Tart, GitHub CLI and jq",
+                             detail: tools.map { "\($0.title): \($0.ok ? "installed" : "missing")" }.joined(separator: " · ")) {
+                        Button("Install") { s.run("Installing tools", ["install-deps"]) }
+                    }
+                    if let auth = s.check("gh_auth") {
+                        CheckRow(ok: auth.ok, required: true, title: auth.title, detail: auth.detail) {
+                            Button("Sign In…") { s.signIn() }.disabled(s.check("gh")?.ok != true)
+                        }
+                    }
+                    if let cfg = s.check("config") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CheckRow(ok: cfg.ok, required: true, title: "GitHub orgs to serve", detail: cfg.detail) { EmptyView() }
+                            HStack {
+                                TextField("my-org, other-org, repo:owner/name", text: $s.orgs)
+                                    .textFieldStyle(.roundedBorder)
+                                    .accessibilityLabel("GitHub orgs to serve")
+                                Button("Save") { s.saveOrgs() }.disabled(s.orgs.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }.padding(.leading, 28)
+                        }
+                    }
+                    if let r = s.check("rosetta") {
+                        CheckRow(ok: r.ok, required: false, title: r.title, detail: r.ok ? r.detail : "Optional: lets jobs run x86-64 tools and containers.") {
+                            Button("Install") { s.run("Installing Rosetta", ["install-rosetta"]) }
+                        }
+                    }
+                    if let l = s.check("cli_link") {
+                        CheckRow(ok: l.ok, required: false, title: l.title, detail: l.ok ? l.detail : "Optional: use tart-runner from a terminal.") {
+                            Button("Add") { s.run("Linking", ["link"]) }
+                        }
+                    }
+                }.padding(6)
+            }
+
+            if let server = mcpServer {
+                let cmd = "claude mcp add --scope user tart-runner -- /usr/bin/python3 '\(server)'"
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Optional: let AI agents control the runners (MCP)").fontWeight(.medium)
+                    HStack {
+                        Text(cmd).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(2)
+                        Spacer()
+                        Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(cmd, forType: .string) }
+                    }
+                }
+            }
+
+            if !s.log.isEmpty || s.busy != nil {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(s.log).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).id("end")
+                    }
+                    .frame(height: 120).padding(6)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                    .onChange(of: s.log) { _ in proxy.scrollTo("end", anchor: .bottom) }
+                }
+            }
+
+            HStack {
+                if let b = s.busy { ProgressView().controlSize(.small); Text("\(b)…").foregroundStyle(.secondary) }
+                Spacer()
+                Button("Re-check") { s.refresh() }.disabled(s.busy != nil)
+                Button("Done") { onDone(); dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!s.requiredOK || s.busy != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .onAppear { s.refresh() }
+    }
+}
+
+// MARK: - App
+
 @main struct TartRunnerApp: App {
     @StateObject private var model = Model()
 
     var body: some Scene {
         MenuBarExtra {
-            ForEach(model.targets) { t in
-                Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
-                       isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
-                    .disabled(model.working.contains(t.name) || t.state == "draining")
-                // Renders as a submenu; a running org picks up the new count within a few seconds.
-                Picker("    Runners", selection: Binding(get: { t.runners },
-                                                         set: { model.act(t.name, ["scale", t.name, String($0)]) })) {
-                    ForEach(Array(Set(1...6).union([t.runners])).sorted(), id: \.self) { n in
-                        Text("\(n) runner\(n == 1 ? "" : "s")").tag(n)
-                    }
-                }
-                .disabled(model.working.contains(t.name))
-                if t.state == "draining" || t.state == "busy" {
-                    Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
-                }
-                Divider()
-            }
-            if let e = model.error { Text(e).lineLimit(3) }
-            Divider()
-            Button("Start all") { model.act("all", ["start"]) }
-                .disabled(!model.targets.contains(where: { !$0.running }))
-            Button("Stop all now") { model.act("all", ["stop", "--now"]) }
-                .disabled(!model.targets.contains(where: \.running))
-            Button("Refresh") { model.refresh() }
-            Button("Open Log") {
-                NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Library/Logs/tart-runner.log"))
-            }
-            Button("Quit") { NSApplication.shared.terminate(nil) }
+            MenuContent(model: model)
         } label: {
-            Image(systemName: model.icon)
+            MenuLabel(icon: model.icon)
         }
+        Window("Set Up Tart Runner", id: "setup") {
+            SetupView(onDone: { model.refresh() })
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+struct MenuLabel: View {
+    let icon: String
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Image(systemName: icon)
+            .task {   // first launch, or anything required missing: open setup
+                let (out, _) = await Task.detached { runCLI(["doctor", "--json"]) }.value
+                let checks = (try? JSONDecoder().decode([Check].self, from: Data(out.utf8))) ?? []
+                let inApps = Bundle.main.bundlePath.hasPrefix("/Applications/")
+                    || Bundle.main.bundlePath.hasPrefix(home.appendingPathComponent("Applications").path + "/")
+                if !inApps || checks.isEmpty || checks.contains(where: { $0.required && !$0.ok }) {
+                    openWindow(id: "setup"); NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+    }
+}
+
+struct MenuContent: View {
+    @ObservedObject var model: Model
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        ForEach(model.targets) { t in
+            Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
+                   isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
+                .disabled(model.working.contains(t.name) || t.state == "draining")
+            // Renders as a submenu; a running org picks up the new count within a few seconds.
+            Picker("    Runners", selection: Binding(get: { t.runners },
+                                                     set: { model.act(t.name, ["scale", t.name, String($0)]) })) {
+                ForEach(Array(Set(1...6).union([t.runners])).sorted(), id: \.self) { n in
+                    Text("\(n) runner\(n == 1 ? "" : "s")").tag(n)
+                }
+            }
+            .disabled(model.working.contains(t.name))
+            if t.state == "draining" || t.state == "busy" {
+                Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
+            }
+            Divider()
+        }
+        if let e = model.error { Text(e).lineLimit(3) }
+        Divider()
+        Button("Start all") { model.act("all", ["start"]) }
+            .disabled(!model.targets.contains(where: { !$0.running }))
+        Button("Stop all now") { model.act("all", ["stop", "--now"]) }
+            .disabled(!model.targets.contains(where: \.running))
+        Button("Refresh") { model.refresh() }
+        Button("Set Up…") { openWindow(id: "setup"); NSApp.activate(ignoringOtherApps: true) }
+        Button("Open Log") { NSWorkspace.shared.open(home.appendingPathComponent("Library/Logs/tart-runner.log")) }
+        Button("Quit") { NSApplication.shared.terminate(nil) }
     }
 }
