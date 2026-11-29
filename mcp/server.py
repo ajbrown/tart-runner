@@ -10,7 +10,7 @@ CLI = os.environ.get("TART_RUNNER_CLI", os.path.join(os.path.dirname(os.path.abs
 ORG = {"type": "string", "description": "Org (or repo target) name, e.g. 'my-org'. Omit for all configured orgs."}
 
 TOOLS = [
-    {"name": "runner_status", "description": "State of the laptop GitHub Actions runners per org: stopped, starting, idle, busy, or draining, with configured runner count, busy_count, and per-VM states.",
+    {"name": "runner_status", "description": "State of the laptop GitHub Actions runners per org: stopped, starting, idle, busy, or draining, with runner count and busy_count. Each VM includes its CPU, memory and disk, and when busy its job: name, status, repo, workflow, ref, and a url to the job's live log on GitHub.",
      "inputSchema": {"type": "object", "properties": {"org": ORG}}},
     {"name": "runner_start", "description": "Start the laptop runner for an org (or all) so it begins taking GitHub Actions jobs.",
      "inputSchema": {"type": "object", "properties": {"org": ORG}}},
@@ -20,6 +20,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "required": ["org", "count"],
                      "properties": {"org": {"type": "string", "description": "Org (or repo target) name, e.g. 'my-org'."},
                                     "count": {"type": "integer", "minimum": 1, "maximum": 99}}}},
+    {"name": "runner_resources", "description": "What the runner VMs cost this Mac right now: VM count, CPU (100 = one core), memory, and disk (base VM, per-job growth, image cache), plus the host's cores and RAM.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_logs", "description": "Recent lines of the runner controller log.",
      "inputSchema": {"type": "object", "properties": {"lines": {"type": "integer", "default": 50, "minimum": 1, "maximum": 1000}}}},
 ]
@@ -41,6 +43,8 @@ def call_tool(name, args):
         return run_cli("start", *target)
     if name == "runner_stop":
         return run_cli("stop", *target, *(["--now"] if args.get("now") else []))
+    if name == "runner_resources":
+        return run_cli("resources")
     if name == "runner_scale":
         count = args.get("count")
         if not org or not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 99:

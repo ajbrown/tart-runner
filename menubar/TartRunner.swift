@@ -27,9 +27,48 @@ func runCLI(_ args: [String], onOutput: ((String) -> Void)? = nil) -> (String, I
     return (String(decoding: collected, as: UTF8.self), p.terminationStatus)
 }
 
+struct Job: Decodable {
+    let name: String, status: String, started: Double
+    let repo: String?, workflow: String?, ref: String?, url: String?
+    var elapsed: String {
+        let s = max(0, Int(Date().timeIntervalSince1970 - started))
+        return s < 60 ? "\(s)s" : s < 3600 ? "\(s / 60)m" : "\(s / 3600)h \(s % 3600 / 60)m"
+    }
+}
+
+struct RunnerVM: Decodable, Identifiable {
+    let vm: String, state: String, cpu: Double, mem_mb: Int, disk_added_gb: Int
+    let job: Job?
+    var id: String { vm }
+    var usage: String { String(format: "CPU %.0f%% · %.1f GB RAM · +%d GB disk", cpu, Double(mem_mb) / 1024, disk_added_gb) }
+}
+
+struct Resources: Decodable {
+    struct Disk: Decodable { let base: Int, jobs: Int, image_cache: Int }
+    struct Host: Decodable { let cpus: Int, mem_mb: Int }
+    let vms: Int, cpu: Double, mem_mb: Int, disk_gb: Disk, host: Host
+    var summary: String {
+        // cpu is ps-style: 100 = one core busy
+        String(format: "This Mac: %d VM%@ · CPU %.1f of %d cores · %.1f of %d GB RAM · %d GB disk",
+               vms, vms == 1 ? "" : "s", cpu / 100, host.cpus, Double(mem_mb) / 1024, host.mem_mb / 1024,
+               disk_gb.base + disk_gb.jobs + disk_gb.image_cache)
+    }
+}
+
+/// Opens Terminal running a tart-runner command (for interactive or streaming commands).
+func runInTerminal(_ name: String, _ args: [String]) {
+    let q: (String) -> String = { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent("tart-runner-\(name).command")
+    let body = "#!/bin/bash\n" + ([cli] + args).map(q).joined(separator: " ") + "\n"
+    try? body.write(to: script, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    NSWorkspace.shared.open(script)
+}
+
 struct Target: Decodable, Identifiable {
     let name: String, target: String, state: String, vm: String, labels: String
     let runners: Int, busy_count: Int
+    let vms: [RunnerVM]
     var id: String { name }
     var running: Bool { state != "stopped" }
     var summary: String { running ? "\(state) (\(busy_count)/\(runners) busy)" : "\(state) (\(runners) runner\(runners == 1 ? "" : "s"))" }
@@ -37,6 +76,7 @@ struct Target: Decodable, Identifiable {
 
 @MainActor final class Model: ObservableObject {
     @Published var targets: [Target] = []
+    @Published var resources: Resources?
     @Published var error: String?
     @Published var working: Set<String> = []
 
@@ -49,8 +89,10 @@ struct Target: Decodable, Identifiable {
         Task.detached {
             let (out, code) = runCLI(["status", "--json"])
             let t = try? JSONDecoder().decode([Target].self, from: Data(out.utf8))
+            let r = try? JSONDecoder().decode(Resources.self, from: Data(runCLI(["resources"]).0.utf8))
             await MainActor.run {
                 self.targets = t ?? []
+                self.resources = r
                 self.error = (code == 0 && t != nil) ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
@@ -133,18 +175,8 @@ struct Check: Decodable, Identifiable {
 
     /// gh's browser sign-in is interactive, so it runs in Terminal.
     func signIn() {
-        let script = FileManager.default.temporaryDirectory.appendingPathComponent("tart-runner-github-login.command")
-        let body = """
-        #!/bin/bash
-        '\(cli.replacingOccurrences(of: "'", with: "'\\''"))' gh-login
-        echo; echo "Done. Close this window and return to Tart Runner."
-        """
-        do {
-            try body.write(to: script, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-            NSWorkspace.shared.open(script)
-            log += "Opened Terminal for GitHub sign-in. Click Re-check when it's done.\n"
-        } catch { log += "Could not open Terminal: \(error.localizedDescription)\n" }
+        runInTerminal("github-login", ["gh-login"])
+        log += "Opened Terminal for GitHub sign-in. Click Re-check when it's done.\n"
     }
 
     func moveToApplications() {
@@ -319,6 +351,7 @@ struct MenuContent: View {
     @ObservedObject var model: Model
     @Environment(\.openWindow) private var openWindow
     var body: some View {
+        if let r = model.resources, r.vms > 0 { Text(r.summary); Divider() }
         ForEach(model.targets) { t in
             Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
                    isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
@@ -331,6 +364,21 @@ struct MenuContent: View {
                 }
             }
             .disabled(model.working.contains(t.name))
+            ForEach(t.vms) { v in
+                if let job = v.job {
+                    Menu("    ▶ \(job.name)\(job.repo.map { " · \($0)" } ?? "") · \(job.elapsed)") {
+                        Text(job.workflow.map { "\($0) · \(job.ref ?? "")" } ?? job.status)
+                        Text(v.usage)
+                        Divider()
+                        if let u = job.url, let url = URL(string: u) {
+                            Button("Open on GitHub") { NSWorkspace.shared.open(url) }
+                        }
+                        Button("Show Live Log") { runInTerminal("log-\(v.vm)", ["job-log", v.vm]) }
+                    }
+                } else {
+                    Text("    ○ \(v.state) runner · \(v.usage)")
+                }
+            }
             if t.state == "draining" || t.state == "busy" {
                 Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
             }

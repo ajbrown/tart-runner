@@ -6,9 +6,9 @@ Three ways to control it, all backed by the same CLI:
 
 | Front end | What |
 |---|---|
-| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `logs [n]`. Leave out the org to act on all of them. Setup: `doctor`, `install-deps`, `gh-login`, `init <targets>`, `link`, `install-rosetta`. |
+| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `resources`, `job-log <vm|org>`, `logs [n]`. Leave out the org to act on all of them. Setup: `doctor`, `install-deps`, `gh-login`, `init <targets>`, `link`, `install-rosetta`. |
 | `TartRunner.app` | Menu bar icon: for each org, an on/off toggle with its state, a Runners picker (1–6) and Force stop; plus Start all, Stop all now, Set Up… and Open Log |
-| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_logs {lines}` |
+| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_resources`, `runner_logs {lines}` |
 
 Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop:
 
@@ -64,6 +64,14 @@ claude mcp add --scope user tart-runner -- /usr/bin/python3 /Applications/TartRu
 ```
 
 The setup window shows this command with the right path, plus a Copy button. Any MCP client works the same way: it's a stdio server that uses only the Python standard library. From a source checkout, use `mcp/server.py` instead.
+
+## Seeing what's running
+
+- **Menu bar:** each busy runner shows its job name, repo and running time. Open it for the workflow and ref, its CPU, RAM and disk, **Open on GitHub** (the job's live log page), and **Show Live Log** (streams the step output from inside the VM in Terminal). A top line shows what all runners cost this Mac.
+- **CLI:** `tart-runner status` lists each runner's job, link and usage (`--json` for scripts). `tart-runner resources` gives totals. `tart-runner job-log <org>` streams the running job's log (or name a VM).
+- **MCP:** `runner_status` includes each job and its link, and `runner_resources` reports usage.
+
+Job details come from the runner's own output and, once per job, its job message inside the VM. CPU and memory come from each VM's macOS process, matched by its open disk image. Disk is how much each VM has grown past the shared base. CPU is ps-style, where 100 means one core.
 
 ## How it works
 

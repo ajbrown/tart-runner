@@ -68,6 +68,7 @@ destroy_vm() {
   tart stop --timeout 5 "$vm" >/dev/null 2>&1
   tart delete "$vm" >/dev/null 2>&1
   deregister "$vm"
+  rm -f "$TSTATE/job.$vm"
   [ -n "${VMFILE:-}" ] && rm -f "$VMFILE"
   log "destroyed $vm"
 }
@@ -265,6 +266,7 @@ status_json() { # one target
     vms=$(gh_runners | jq -c --argjson names "$(all_vms | jq -R . | jq -sc .)" '
       [ $names[] as $n | (map(select(.name==$n))[0]) as $r
         | {vm:$n, state:(if $r == null or $r.status != "online" then "starting" elif $r.busy then "busy" else "idle" end)} ]')
+    vms=$(enrich_vms "$vms")
     if [ -f "$TSTATE/drain" ]; then state="draining"
     else state=$(jq -r 'map(.state) as $s | if ($s|index("busy")) then "busy" elif ($s|index("idle")) then "idle" else "starting" end' <<<"$vms"); fi
   fi
@@ -273,6 +275,102 @@ status_json() { # one target
     '{name:$slug, target:$target, state:$state, labels:$labels, runners:$count,
       busy_count:($vms|map(select(.state=="busy"))|length), vms:$vms,
       vm:($vms[0].vm // ""), busy:($vms|any(.state=="busy"))}'
+}
+
+# --- observability: what each runner is doing, and what it costs this Mac ---
+# Runs inside a VM: repo/run/attempt/workflow/ref/job name from the runner's job message (its worker log).
+GUEST_JOB_INFO='f=$(ls -t ~/actions-runner/_diag/Worker_*.log 2>/dev/null | head -1); [ -n "$f" ] || exit 1
+v() { grep -A4 "\"k\": \"$1\"" "$f" | grep -m1 -oE "\"v\": *\"[^\"]*\"" | sed -E "s/.*\"v\": *\"//; s/\"$//"; }
+printf "%s\t%s\t%s\t%s\t%s\n" "$(v repository)" "$(v run_id)" "$(v run_attempt)" "$(v workflow)" "$(v ref)"'
+# Runs inside a VM: streams the job's step log pages as they grow, until the job ends.
+GUEST_LIVE_LOG='cd ~/actions-runner/_diag/pages 2>/dev/null || { echo "no job log yet"; exit 1; }
+declare -A off
+while :; do
+  for f in $(ls -1 *.log 2>/dev/null | sort -V); do
+    s=$(stat -c%s "$f"); o=${off[$f]:-0}
+    if [ "$s" -gt "$o" ]; then tail -c +$((o+1)) "$f" | head -c $((s-o)); off[$f]=$s; fi
+  done
+  pgrep -f Runner.Worker >/dev/null || { echo; echo "[job finished]"; exit 0; }
+  sleep 2
+done'
+
+with_timeout() { local t="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$t" "$@"; }   # macOS has no timeout(1)
+
+scan_host() { # one pass over the Mac: VM processes (matched to VMs by their open disk image) and VM sizes
+  local p name
+  HOST_VMS=""
+  for p in $(pgrep -f com.apple.Virtualization.VirtualMachine); do
+    name=$(lsof -p "$p" 2>/dev/null | grep -oE '\.tart/vms/[^/]+/disk\.img' | head -1 | cut -d/ -f3)
+    [ -n "$name" ] && HOST_VMS+="$name $(ps -o %cpu=,rss= -p "$p" | awk '{print $1, $2}')"$'\n'
+  done
+  VM_SIZES=$(tart list --format json 2>/dev/null | jq -r '.[] | select(.Source=="local") | "\(.Name) \(.Size)"')
+  BASE_SIZE=$(awk -v n="$BASE" '$1==n {print $2}' <<<"$VM_SIZES"); BASE_SIZE=${BASE_SIZE:-0}
+}
+
+job_json() { # the job on busy <vm>: name/status/start from the runner's output; repo/run/link read from the VM once per job
+  local vm="$1"; local i out line name started status info repo run attempt wf ref url cache="$TSTATE/job.$1"
+  i=${vm#laptop-$SLUG-}; i=${i%%-*}; out="$TSTATE/out.$i"
+  line=$(grep -E 'Z: Running job: ' "$out" 2>/dev/null | tail -1)
+  [ -n "$line" ] || { echo null; return; }
+  name=${line#*Running job: }
+  started=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$(sed -E 's/^([0-9-]+ [0-9:]+)Z.*/\1/' <<<"$line")" +%s 2>/dev/null || echo 0)
+  status=$(grep -oE 'completed with result: [A-Za-z]+' "$out" | tail -1 | awk '{print tolower($4)}'); status=${status:-running}
+  if [ ! -s "$cache" ]; then
+    info=$(with_timeout 8 tart exec "$vm" bash -c "$GUEST_JOB_INFO" 2>/dev/null || true)
+    IFS=$'\t' read -r repo run attempt wf ref <<<"$info"
+    if [ -n "$repo" ] && [ -n "$run" ]; then
+      url=$(gh api "repos/$repo/actions/runs/$run/attempts/${attempt:-1}/jobs?per_page=100" \
+              --jq ".jobs[] | select(.runner_name==\"$vm\") | .html_url" 2>/dev/null | head -1)
+      jq -nc --arg repo "$repo" --arg run "$run" --arg wf "$wf" --arg ref "$ref" \
+        --arg url "${url:-https://github.com/$repo/actions/runs/$run}" \
+        '{repo:$repo, run_id:$run, workflow:$wf, ref:$ref, url:$url}' > "$cache"
+    fi
+  fi
+  jq -nc --arg name "$name" --arg status "$status" --argjson started "$started" \
+    --argjson c "$(cat "$cache" 2>/dev/null || echo '{}')" '{name:$name, status:$status, started:$started} + $c'
+}
+
+enrich_vms() { # add cpu, mem_mb, disk_added_gb and (when busy) job to each vm in a status vms array
+  local v n st cpu rss size job
+  jq -c '.[]' <<<"$1" | while read -r v; do
+    n=$(jq -r .vm <<<"$v"); st=$(jq -r .state <<<"$v")
+    read -r cpu rss <<<"$(awk -v n="$n" '$1==n {print $2, $3}' <<<"$HOST_VMS")"
+    size=$(awk -v n="$n" '$1==n {print $2}' <<<"$VM_SIZES"); size=${size:-0}
+    job=null; [ "$st" = busy ] && job=$(job_json "$n")
+    jq -c --argjson cpu "${cpu:-0}" --argjson mem "$(( ${rss:-0} / 1024 ))" \
+      --argjson disk "$(( size > BASE_SIZE ? size - BASE_SIZE : 0 ))" --argjson job "$job" \
+      '. + {cpu:$cpu, mem_mb:$mem, disk_added_gb:$disk, job:$job}' <<<"$v"
+  done | jq -sc .
+}
+
+cmd_resources() { # what all runners cost this Mac right now
+  local img="$HOME/.tart/cache/OCIs/${IMAGE%:*}" cache_kb
+  cache_kb=$(du -sk "$img" 2>/dev/null | awk '{print $1}')
+  awk 'NF==3 {n++; c+=$2; m+=$3} END {printf "%d %.1f %d\n", n, c, m/1024}' <<<"$HOST_VMS" | {
+    read -r n cpu mem
+    jq -nc --argjson n "${n:-0}" --argjson cpu "${cpu:-0}" --argjson mem "${mem:-0}" \
+      --argjson base "$BASE_SIZE" --argjson cache "$(( ${cache_kb:-0} / 1048576 ))" \
+      --argjson jobs "$(awk -v b="$BASE_SIZE" '$1 ~ /^laptop-/ && $2 > b {s += $2 - b} END {print s+0}' <<<"$VM_SIZES")" \
+      --argjson cpus "$(sysctl -n hw.ncpu)" --argjson hostmem "$(( $(sysctl -n hw.memsize) / 1048576 ))" \
+      '{vms:$n, cpu:$cpu, mem_mb:$mem, disk_gb:{base:$base, jobs:$jobs, image_cache:$cache},
+        host:{cpus:$cpus, mem_mb:$hostmem}}'
+  }
+}
+
+cmd_job_log() { # tart-runner job-log <vm | org>: stream the live step log of a running job
+  local want="$1" vm="" t v
+  if [[ "$want" == laptop-* ]]; then vm="$want"
+  else
+    select_target "$want"
+    local runners; runners=$(gh_runners)
+    for v in $(all_vms); do
+      [ "$(jq -r --arg n "$v" '.[] | select(.name==$n) | .busy' <<<"$runners")" = true ] && { vm="$v"; break; }
+    done
+    [ -n "$vm" ] || { echo "$SLUG has no running job" >&2; return 1; }
+  fi
+  echo "== live log for the job on $vm (Ctrl-C to stop) =="
+  # the VM is deleted the moment its job ends, which cuts the stream; say so instead of showing a transport error
+  tart exec "$vm" bash -c "$GUEST_LIVE_LOG" 2>/dev/null || echo "[stream ended: the job finished and its runner VM was removed]"
 }
 
 # --- setup: doctor, install-deps, init, link, gh-login. Runs before tart/gh/jq exist, so no jq here ---
@@ -442,9 +540,15 @@ case "$cmd" in
   start)  for t in "${picked[@]}"; do select_target "$t"; cmd_start; done ;;
   stop)   for t in "${picked[@]}"; do select_target "$t"; cmd_stop "$now"; done ;;
   status)
+    scan_host
     all=$(for t in "${picked[@]}"; do select_target "$t"; status_json; done | jq -sc .)
     if [ -n "${json:-}" ]; then echo "$all"
-    else jq -r '.[] | "\(.name): \(.state)  \(.busy_count)/\(.runners) busy\(if (.vms|length) > 0 then "  vms=" + (.vms|map("\(.vm)(\(.state))")|join(",")) else "" end)  labels=\(.labels)"' <<<"$all"; fi ;;
+    else jq -r '.[] | "\(.name): \(.state)  \(.busy_count)/\(.runners) busy  labels=\(.labels)",
+                     (.vms[] | "  \(.vm)  \(.state)  cpu \(.cpu)%  mem \(.mem_mb / 1024 * 10 | round / 10) GB  disk +\(.disk_added_gb) GB"
+                               + (if .job then "\n    \(.job.name) [\(.job.status)] \(.job.repo // "") \(.job.url // "")" else "" end))' <<<"$all"; fi ;;
+  resources) scan_host; cmd_resources ;;
+  job-log) [ ${#picked[@]} -eq 1 ] || { echo "usage: tart-runner job-log <vm | org>" >&2; exit 2; }
+           cmd_job_log "${picked[0]}" ;;
   logs)   n=50; [ ${#picked[@]} -gt 0 ] && [[ "${picked[0]}" =~ ^[0-9]+$ ]] && n="${picked[0]}"
           tail -n "$n" "$LOG" 2>/dev/null ;;
   scale)  [ ${#picked[@]} -eq 2 ] || { echo "usage: tart-runner scale <org> <count>" >&2; exit 2; }
@@ -453,6 +557,7 @@ case "$cmd" in
   worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
   *) cat >&2 <<'USAGE'
 usage: tart-runner start [org] | stop [org] [--now] | scale <org> <count> | status [org] [--json] | logs [lines]
+       tart-runner resources | job-log <vm | org>
        tart-runner doctor [--json] | install-deps | install-rosetta | gh-login | init <targets...> | link
 (org defaults to all configured orgs)
 USAGE
