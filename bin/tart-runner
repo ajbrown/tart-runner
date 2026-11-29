@@ -7,7 +7,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 CONF="${TART_RUNNER_CONFIG:-$HOME/.config/tart-runner/config}"
 # Defaults; override in $CONF (plain shell assignments).
 TARGETS="org:your-org"                    # space-separated: org:<name> or repo:<owner>/<name>
-LABELS="laptop"
+LABELS="laptop"                           # comma-separated runner labels; override one org with LABELS_<org>="a,b"
 IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 RUNNERS=1                                 # concurrent runners (VMs) per org; override one org with RUNNERS_<org>=N
 CPU=8                                     # per VM
@@ -15,11 +15,16 @@ MEMORY_MB=16384                           # per VM
 TARGET=""
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$TARGET" ] && TARGETS="$TARGET"     # old single-target configs
+DEFAULT_LABELS="$LABELS"
 
 STATE="$HOME/Library/Application Support/tart-runner"
 LOG="$HOME/Library/Logs/tart-runner.log"
 SELF="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/$(basename "$0")"
 BASE="tart-runner-base"
+BASE_RECIPE=2   # bump when the base VM setup changes, so existing bases are rebuilt
+ROSETTA_SETUP="$(dirname "$SELF")/../vm/rosetta-setup.sh"
+# Rosetta for Linux lets the arm64 VMs run x86-64 binaries and linux/amd64 containers.
+ROSETTA_ARGS=(); [ -d /Library/Apple/usr/libexec/oah/RosettaLinux ] && ROSETTA_ARGS=(--rosetta=rosetta)
 mkdir -p "$STATE"
 
 # --- per-target globals --------------------------------------------------------
@@ -39,6 +44,8 @@ select_target() { # accepts "org:x", "repo:o/r", or the short slug ("x", "o-r")
   PLIST="$HOME/Library/LaunchAgents/$LABEL_ID.plist"
   TSTATE="$STATE/$SLUG"; mkdir -p "$TSTATE"
   local v="RUNNERS_${SLUG//[-.]/_}"; COUNT="${!v:-$RUNNERS}"
+  local lv="LABELS_${SLUG//[-.]/_}"; LABELS="${!lv:-$DEFAULT_LABELS}"
+  [[ "$LABELS" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || { echo "$SLUG: bad labels '$LABELS' (comma-separated, no spaces)" >&2; exit 2; }
   [[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || { echo "$SLUG: runner count must be a positive integer, got '$COUNT'" >&2; exit 2; }
 }
 slug_of() { local s="${1#*:}"; echo "${s//\//-}"; }
@@ -86,24 +93,27 @@ owns_lock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; }
 unlock_base() { owns_lock && rm -rf "$LOCK"; }
 
 ensure_base() { # local copy of $IMAGE with the latest actions/runner; GitHub refuses runners that fall too far behind
-  local want have; want=$(gh api repos/actions/runner/releases/latest --jq '.tag_name | ltrimstr("v")' 2>/dev/null)
+  local want have runner; runner=$(gh api repos/actions/runner/releases/latest --jq '.tag_name | ltrimstr("v")' 2>/dev/null)
+  want=${runner:+$runner+r$BASE_RECIPE}
   have=$(cat "$STATE/base-version" 2>/dev/null)
   tart get "$BASE" >/dev/null 2>&1 || have=""
   [ -z "$want" ] && [ -n "$have" ] && return 0   # API hiccup: keep the base we have
   [ -n "$want" ] && [ "$want" = "$have" ] && return 0
   [ -z "$want" ] && { log "cannot look up latest runner version"; return 1; }
-  log "building $BASE with runner $want"
+  log "building $BASE with runner $runner (recipe $BASE_RECIPE${ROSETTA_ARGS[@]+, Rosetta})"
   tart delete "$BASE" >/dev/null 2>&1
   bg tart clone "$IMAGE" "$BASE" || return 1
-  tart run "$BASE" --no-graphics >/dev/null 2>&1 &
+  tart run "$BASE" --no-graphics ${ROSETTA_ARGS[@]+"${ROSETTA_ARGS[@]}"} >/dev/null 2>&1 &
   local ok=; wait_exec "$BASE" && bg tart exec "$BASE" bash -lc "cd ~/actions-runner && curl -fsSL \
-    https://github.com/actions/runner/releases/download/v$want/actions-runner-linux-arm64-$want.tar.gz | tar xz \
-    && ./bin/Runner.Listener --version | grep -qx '$want' && sync" && ok=1
+    https://github.com/actions/runner/releases/download/v$runner/actions-runner-linux-arm64-$runner.tar.gz | tar xz \
+    && ./bin/Runner.Listener --version | grep -qx '$runner'" \
+    && tart exec -i "$BASE" sudo bash -s < "$ROSETTA_SETUP" \
+    && bg tart exec "$BASE" sudo sync && ok=1
   # without the sync above, tart stop loses the unflushed writes (files end up zero bytes)
   tart stop --timeout 60 "$BASE" >/dev/null 2>&1
   [ -z "$ok" ] && { log "base build failed"; tart delete "$BASE" >/dev/null 2>&1; return 1; }
   echo "$want" > "$STATE/base-version"
-  log "base ready: runner $want"
+  log "base ready: runner $runner (recipe $BASE_RECIPE)"
 }
 
 # org-wide drain (stop), or this worker retired by a scale-down
@@ -131,7 +141,7 @@ worker() { # one runner slot; exits 0 when the org is draining
     unlock_base
     [ $rc -ne 0 ] && { log "clone failed"; rm -f "$VMFILE"; nap 30; continue; }
     tart set "$vm" --cpu "$CPU" --memory "$MEMORY_MB"
-    tart run "$vm" --no-graphics >/dev/null 2>&1 &
+    tart run "$vm" --no-graphics ${ROSETTA_ARGS[@]+"${ROSETTA_ARGS[@]}"} >/dev/null 2>&1 &
     wait_exec "$vm" || { log "VM never came up"; destroy_vm "$vm"; nap 30; continue; }
     draining && { destroy_vm "$vm"; continue; }   # don't register a runner we are about to stop
 

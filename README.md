@@ -23,7 +23,9 @@ RUNNERS=1               # default for every org
 RUNNERS_my_org=3        # my-org runs up to 3 jobs at once
 ```
 
-Or change it while it runs: pick a count in the menu bar, run `tart-runner scale my-org 3`, or call the `runner_scale` MCP tool. Each one writes the config, and a running org applies the change within a few seconds. New runners start right away. Extra ones stop at once if idle, or after their current job if busy.
+Runner labels work the same way. `LABELS` (comma-separated) applies to every org, and `LABELS_<org>` overrides it for one org. New labels apply when that org restarts. A label that matches another runner pool's name lets the laptop share that pool's queue. For example, `LABELS_my_org="laptop,cybertron"` makes the laptop take `runs-on: cybertron` jobs alongside an ARC scale set named `cybertron`, and the scale set takes them all again when the laptop is off.
+
+Or change the runner count while it runs: pick a count in the menu bar, run `tart-runner scale my-org 3`, or call the `runner_scale` MCP tool. Each one writes the config, and a running org applies the change within a few seconds. New runners start right away. Extra ones stop at once if idle, or after their current job if busy.
 
 ## Install
 
@@ -49,6 +51,7 @@ Any MCP client works the same way: it's a stdio server that uses only the Python
 
 - `start` installs and loads one LaunchAgent per org (`org.tart-runner.<org>`), each running `tart-runner loop <org>`. launchd restarts a loop if it crashes. A clean drain exit stays stopped.
 - All orgs clone from one shared `tart-runner-base` VM. A lock makes sure only one loop rebuilds or clones it at a time.
+- **x86-64 support:** the VMs are arm64, but if Rosetta is installed on the Mac (`softwareupdate --install-rosetta`), every VM boots with Rosetta for Linux and [`vm/rosetta-setup.sh`](vm/rosetta-setup.sh) registers it in the base. amd64 binaries (for example a `linux_amd64` tool download) and `--platform linux/amd64` containers then run transparently. Rosetta doesn't support AVX instructions, so a few tools still need a real x86 runner.
 - `stop` waits for a running job to finish, then exits. If the runner is idle, it stops right away. `stop --now` kills the VM, so the job in progress fails.
 - When it stops, it deletes the VM and deregisters the runner from GitHub, so no offline runners pile up.
 - Log: `~/Library/Logs/tart-runner.log`. State: `~/Library/Application Support/tart-runner/`.
