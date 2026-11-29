@@ -33,6 +33,18 @@ Or change the runner count while it runs: pick a count in the menu bar, run `tar
 
 Requires an Apple silicon Mac with macOS 13 or later.
 
+**With Homebrew:**
+
+```bash
+brew tap ajbrown/tap
+brew trust --cask ajbrown/tap/tart-runner     # Homebrew 7+ loads third-party casks only once you trust them
+brew install --cask ajbrown/tap/tart-runner
+```
+
+Then open Tart Runner from Applications and continue at step 3. The cask also puts `tart-runner` on your PATH. Update with `brew upgrade --cask tart-runner`. Uninstalling stops your runners first, and `--zap` also removes settings, job history and logs.
+
+**Or download it:**
+
 1. Download `TartRunner-<version>.zip` from [Releases](https://github.com/ajbrown/tart-runner/releases), unzip it, and move **TartRunner.app** to **Applications**.
 2. Open it. Releases are signed by Bluminal Labs and notarized by Apple, so it opens like any other downloaded app.
 3. The **Set Up Tart Runner** window opens and walks you through the rest:

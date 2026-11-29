@@ -46,6 +46,12 @@
 
       <h2 id="install">Install</h2>
       <p>You need an Apple silicon Mac with macOS 13 or later, and admin access to the GitHub orgs you want to serve. Registering org runners requires it.</p>
+      <h3>With Homebrew</h3>
+<pre><code>brew tap ajbrown/tap
+brew trust --cask ajbrown/tap/tart-runner
+brew install --cask ajbrown/tap/tart-runner</code></pre>
+      <p>Homebrew 7 and later only load a cask from a third-party tap after you trust it, which is what the second command does. The cask installs the app, puts <code>tart-runner</code> on your PATH, and shows a reminder to open the app to finish setup. Update with <code>brew upgrade --cask tart-runner</code>. <code>brew uninstall --cask tart-runner</code> stops your runners first, and adding <code>--zap</code> also removes settings, job history and logs.</p>
+      <h3>Or download it</h3>
       <ol>
         <li>Download <code>TartRunner-&lt;version&gt;.zip</code> from <a href="https://github.com/ajbrown/tart-runner/releases/latest">the latest release</a> and unzip it. To check the download, compare it with the release's <code>.sha256</code> file: <code>shasum -a 256 -c TartRunner-&lt;version&gt;.zip.sha256</code>.</li>
         <li>Move <strong>TartRunner.app</strong> to <strong>Applications</strong>. Its background runners point at the app, so it needs to stay in one place.</li>

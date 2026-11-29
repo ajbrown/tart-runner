@@ -146,7 +146,11 @@
           <li>Open it. The setup window installs what's missing and signs you in to GitHub.</li>
           <li>Enter the orgs to serve, then switch them on from the menu bar icon.</li>
         </ol>
-        <p>Prefer a terminal? The app's command does the same setup:</p>
+        <p>Or install with Homebrew:</p>
+<pre><code>brew tap ajbrown/tap
+brew trust --cask ajbrown/tap/tart-runner
+brew install --cask ajbrown/tap/tart-runner</code></pre>
+        <p>Prefer a terminal for setup too? The app's command does the same setup:</p>
 <pre><code>tart-runner install-deps
 tart-runner gh-login
 tart-runner init org:my-org
