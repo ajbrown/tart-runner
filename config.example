@@ -1,0 +1,6 @@
+# tart-runner config (sourced as shell). Copied to ~/.config/tart-runner/config by install.sh.
+TARGETS="org:bluminal org:hoopgenie"   # space-separated: org:<name> or repo:<owner>/<name>
+LABELS="laptop"                # runs-on label your workflows target
+IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
+CPU=8                          # per VM; each enabled org keeps one VM up
+MEMORY_MB=16384
