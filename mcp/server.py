@@ -22,6 +22,8 @@ TOOLS = [
                                     "count": {"type": "integer", "minimum": 1, "maximum": 99}}}},
     {"name": "runner_resources", "description": "What the runner VMs cost this Mac right now: VM count, CPU (100 = one core), memory, and disk (base VM, per-job growth, image cache), plus the host's cores and RAM.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_stats", "description": "Jobs run on this Mac for today, this week (from Monday), this month and all time: jobs, passed, failed, other, run time in seconds, and value (what the same minutes would cost on GitHub-hosted Linux runners), plus an all-time breakdown by org.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_logs", "description": "Recent lines of the runner controller log.",
      "inputSchema": {"type": "object", "properties": {"lines": {"type": "integer", "default": 50, "minimum": 1, "maximum": 1000}}}},
 ]
@@ -43,6 +45,8 @@ def call_tool(name, args):
         return run_cli("start", *target)
     if name == "runner_stop":
         return run_cli("stop", *target, *(["--now"] if args.get("now") else []))
+    if name == "runner_stats":
+        return run_cli("stats", "--json")
     if name == "runner_resources":
         return run_cli("resources")
     if name == "runner_scale":

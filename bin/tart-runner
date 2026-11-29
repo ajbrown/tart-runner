@@ -12,6 +12,7 @@ IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 RUNNERS=1                                 # concurrent runners (VMs) per org; override one org with RUNNERS_<org>=N
 CPU=8                                     # per VM
 MEMORY_MB=16384                           # per VM
+HOSTED_PRICE_PER_MIN=0.006                # GitHub-hosted Linux rate, used by `stats` to value jobs run here
 TARGET=""
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$TARGET" ] && TARGETS="$TARGET"     # old single-target configs
@@ -156,6 +157,7 @@ worker() { # one runner slot; exits 0 when the org is draining
     local t0=$SECONDS; wait $!
     local took=$((SECONDS - t0))
     log "job done on $vm (${took}s)"
+    record_job "$vm" "$TSTATE/out.$WORKER"
     destroy_vm "$vm"
     # a runner that exits fast without ever running a job failed to connect; back off instead of churning VMs
     if [ "$took" -lt 20 ] && ! grep -q "Running job" "$TSTATE/out.$WORKER" && ! draining; then
@@ -373,6 +375,78 @@ cmd_job_log() { # tart-runner job-log <vm | org>: stream the live step log of a 
   tart exec "$vm" bash -c "$GUEST_LIVE_LOG" 2>/dev/null || echo "[stream ended: the job finished and its runner VM was removed]"
 }
 
+# --- job history and stats ---
+HISTORY="$STATE/jobs.jsonl"   # one JSON line per finished job
+
+record_job() { # <vm> <runner output file>: append the finished job to the history (no-op if no job ran)
+  local vm="$1" out="$2" start_line end_line start end result info repo run attempt wf ref
+  start_line=$(grep -E 'Z: Running job: ' "$out" 2>/dev/null | tail -1)
+  end_line=$(grep -E 'Z: Job .* completed with result: ' "$out" 2>/dev/null | tail -1)
+  [ -n "$start_line" ] && [ -n "$end_line" ] || return 0
+  start=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$(sed -E 's/^([0-9-]+ [0-9:]+)Z.*/\1/' <<<"$start_line")" +%s 2>/dev/null) || return 0
+  end=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$(sed -E 's/^([0-9-]+ [0-9:]+)Z.*/\1/' <<<"$end_line")" +%s 2>/dev/null) || return 0
+  result=$(sed -E 's/.*completed with result: ([A-Za-z]+).*/\1/' <<<"$end_line" | tr '[:upper:]' '[:lower:]')
+  info=$(with_timeout 8 tart exec "$vm" bash -c "$GUEST_JOB_INFO" 2>/dev/null || true)
+  IFS=$'\t' read -r repo run attempt wf ref <<<"$info"
+  # one short line, appended with a single write, so workers writing at once don't interleave
+  jq -nc --argjson start "$start" --argjson end "$end" --arg result "$result" --arg org "$SLUG" \
+    --arg repo "$repo" --arg wf "$wf" --arg job "${start_line#*Running job: }" --arg run "$run" --arg vm "$vm" \
+    '{end:$end, start:$start, secs:($end-$start), result:$result, org:$org, repo:$repo, workflow:$wf, job:$job, run_id:$run, vm:$vm}' \
+    >> "$HISTORY"
+}
+
+stats_json() { # totals for today, this week (from Monday), this month and all time, in local time
+  local today week month dow
+  today=$(date -j -f '%Y-%m-%d %H:%M:%S' "$(date +%F) 00:00:00" +%s)
+  dow=$(date +%u); week=$(date -j -v-"$((dow - 1))"d -f '%Y-%m-%d %H:%M:%S' "$(date +%F) 00:00:00" +%s)
+  month=$(date -j -f '%Y-%m-%d %H:%M:%S' "$(date +%Y-%m)-01 00:00:00" +%s)
+  cat "$HISTORY" 2>/dev/null | jq -sc --argjson today "$today" --argjson week "$week" --argjson month "$month" \
+    --argjson rate "$HOSTED_PRICE_PER_MIN" '
+    # GitHub bills each hosted job per minute, rounded up
+    def agg: {jobs: length,
+              passed: (map(select(.result == "succeeded")) | length),
+              failed: (map(select(.result == "failed")) | length),
+              secs: (map(.secs) | add // 0),
+              billed_min: (map(.secs / 60 | ceil) | add // 0)}
+             | .other = (.jobs - .passed - .failed) | .value = (.billed_min * $rate * 100 | round / 100);
+    {today: (map(select(.end >= $today)) | agg), week: (map(select(.end >= $week)) | agg),
+     month: (map(select(.end >= $month)) | agg), all: agg,
+     by_org: (group_by(.org) | map({org: .[0].org} + agg) | sort_by(-.jobs)),
+     since: (map(.start) | min), rate: $rate}'
+}
+
+cmd_stats() {
+  local j; j=$(stats_json)
+  [ -n "${json:-}" ] && { echo "$j"; return; }
+  jq -r '
+    def dur: if . < 60 then "\(.)s" elif . < 3600 then "\(. / 60 | floor)m \(. % 60)s"
+             else "\(. / 3600 | floor)h \(. % 3600 / 60 | floor)m" end;
+    def money: "$" + (. * 100 | round | tostring | if length < 3 then ("00" + .)[-3:] else . end | .[:-2] + "." + .[-2:]);
+    def bar($f; $w): ([range(0; ($f * $w) | round)] | map("█") | join("")) + ([range(0; $w - (($f * $w) | round))] | map("░") | join(""));
+    def lpad($n): tostring | (" " * ([$n - length, 0] | max)) + .;
+    def rpad($n): tostring | . + (" " * ([$n - length, 0] | max));
+    def row($label): "\($label | rpad(12))\(.jobs | lpad(6))\(.passed | lpad(8))\(.failed | lpad(8))\(.other | lpad(7))\(.secs | dur | lpad(11))\(.value | money | lpad(15))";
+    "Tart Runner Gains",
+    ("═" * 68),
+    "\("" | rpad(12))\("Jobs" | lpad(6))\("Passed" | lpad(8))\("Failed" | lpad(8))\("Other" | lpad(7))\("Run time" | lpad(11))\("Hosted value" | lpad(15))",
+    (.today | row("Today")), (.week | row("This week")), (.month | row("This month")), (.all | row("All time")),
+    ("─" * 68),
+    (if .all.jobs == 0 then "No finished jobs recorded yet. Jobs are counted as each one finishes."
+     else
+       (.all as $a | ($a.passed / $a.jobs) as $f
+         | "Success rate:      \(bar($f; 24)) \($f * 1000 | round / 10)%"),
+       "CI time on this Mac: \(.all.secs | dur), worth about \(.all.value | money) at GitHub-hosted Linux pricing ($\(.rate)/min)",
+       "",
+       "By org (all time)",
+       ("─" * 68),
+       " #  \("Org" | rpad(18))\("Jobs" | lpad(6))\("Passed" | lpad(8))\("Failed" | lpad(8))\("Run time" | lpad(11))\("Value" | lpad(9))  Share",
+       (.all.jobs as $total | .by_org | to_entries[]
+         | "\(.key + 1 | tostring | lpad(2)). \(.value.org | rpad(18))\(.value.jobs | lpad(6))\(.value.passed | lpad(8))\(.value.failed | lpad(8))\(.value.secs | dur | lpad(11))\(.value.value | money | lpad(9))  \(bar(.value.jobs / $total; 10))"),
+       ("─" * 68),
+       "Counting since \(.since | strflocaltime("%b %-d, %Y"))."
+     end)' <<<"$j"
+}
+
 # --- setup: doctor, install-deps, init, link, gh-login. Runs before tart/gh/jq exist, so no jq here ---
 LOCAL_BIN="$HOME/.local/bin"
 TART_TEAM_ID="9M2P8L4D89"   # Cirrus Labs' Developer ID team; a downloaded tart.app must be signed by it
@@ -547,6 +621,7 @@ case "$cmd" in
                      (.vms[] | "  \(.vm)  \(.state)  cpu \(.cpu)%  mem \(.mem_mb / 1024 * 10 | round / 10) GB  disk +\(.disk_added_gb) GB"
                                + (if .job then "\n    \(.job.name) [\(.job.status)] \(.job.repo // "") \(.job.url // "")" else "" end))' <<<"$all"; fi ;;
   resources) scan_host; cmd_resources ;;
+  stats)  cmd_stats ;;
   job-log) [ ${#picked[@]} -eq 1 ] || { echo "usage: tart-runner job-log <vm | org>" >&2; exit 2; }
            cmd_job_log "${picked[0]}" ;;
   logs)   n=50; [ ${#picked[@]} -gt 0 ] && [[ "${picked[0]}" =~ ^[0-9]+$ ]] && n="${picked[0]}"
@@ -557,7 +632,7 @@ case "$cmd" in
   worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
   *) cat >&2 <<'USAGE'
 usage: tart-runner start [org] | stop [org] [--now] | scale <org> <count> | status [org] [--json] | logs [lines]
-       tart-runner resources | job-log <vm | org>
+       tart-runner resources | stats [--json] | job-log <vm | org>
        tart-runner doctor [--json] | install-deps | install-rosetta | gh-login | init <targets...> | link
 (org defaults to all configured orgs)
 USAGE

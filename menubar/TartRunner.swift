@@ -49,10 +49,17 @@ struct Resources: Decodable {
     let vms: Int, cpu: Double, mem_mb: Int, disk_gb: Disk, host: Host
     var summary: String {
         // cpu is ps-style: 100 = one core busy
-        String(format: "This Mac: %d VM%@ · CPU %.1f of %d cores · %.1f of %d GB RAM · %d GB disk",
+        String(format: "This Mac: %d VM%@ · %.1f of %d cores · %.0f of %d GB RAM · %d GB disk",
                vms, vms == 1 ? "" : "s", cpu / 100, host.cpus, Double(mem_mb) / 1024, host.mem_mb / 1024,
                disk_gb.base + disk_gb.jobs + disk_gb.image_cache)
     }
+}
+
+struct Stats: Decodable {
+    struct Period: Decodable {
+        let jobs: Int, passed: Int, failed: Int, other: Int, secs: Int, value: Double
+    }
+    let today: Period, week: Period, month: Period, all: Period
 }
 
 /// Opens Terminal running a tart-runner command (for interactive or streaming commands).
@@ -77,6 +84,7 @@ struct Target: Decodable, Identifiable {
 @MainActor final class Model: ObservableObject {
     @Published var targets: [Target] = []
     @Published var resources: Resources?
+    @Published var stats: Stats?
     @Published var error: String?
     @Published var working: Set<String> = []
 
@@ -90,7 +98,9 @@ struct Target: Decodable, Identifiable {
             let (out, code) = runCLI(["status", "--json"])
             let t = try? JSONDecoder().decode([Target].self, from: Data(out.utf8))
             let r = try? JSONDecoder().decode(Resources.self, from: Data(runCLI(["resources"]).0.utf8))
+            let st = try? JSONDecoder().decode(Stats.self, from: Data(runCLI(["stats", "--json"]).0.utf8))
             await MainActor.run {
+                self.stats = st
                 self.targets = t ?? []
                 self.resources = r
                 self.error = (code == 0 && t != nil) ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -319,12 +329,16 @@ struct SetupView: View {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(model: model)
+            PanelView(model: model)
         } label: {
             MenuLabel(icon: model.icon)
         }
+        .menuBarExtraStyle(.window)   // a custom panel instead of a native menu, so it can carry the brand
         Window("Set Up Tart Runner", id: "setup") {
             SetupView(onDone: { model.refresh() })
+                .tint(Brand.gold)
+                .background(Brand.night)
+                .environment(\.colorScheme, .dark)
         }
         .windowResizability(.contentSize)
     }
@@ -347,52 +361,176 @@ struct MenuLabel: View {
     }
 }
 
-struct MenuContent: View {
+// MARK: - Panel (Bluminal Labs brand: indigo night; gold = this Mac; blue = links)
+
+enum Brand {
+    static let night = Color(red: 0x15 / 255, green: 0x18 / 255, blue: 0x29 / 255)
+    static let deep = Color(red: 0x11 / 255, green: 0x14 / 255, blue: 0x22 / 255)
+    static let surface = Color(red: 0x1a / 255, green: 0x1e / 255, blue: 0x33 / 255)
+    static let line = Color(red: 0x2d / 255, green: 0x31 / 255, blue: 0x43 / 255)
+    static let ink = Color(red: 0xf4 / 255, green: 0xf3 / 255, blue: 0xf0 / 255)
+    static let mute = Color(red: 0x9a / 255, green: 0x9e / 255, blue: 0xb0 / 255)
+    static let blue = Color(red: 0x8d / 255, green: 0xb0 / 255, blue: 0xfa / 255)   // link blue, readable on night
+    static let gold = Color(red: 0xe6 / 255, green: 0xac / 255, blue: 0x37 / 255)
+    // The brand's bloom lettermark (bundled SVG; NSImage reads SVG on macOS 14+, so it's optional)
+    static let mark: NSImage? = Bundle.main.url(forResource: "lettermark", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
+}
+
+struct PanelView: View {
     @ObservedObject var model: Model
     @Environment(\.openWindow) private var openWindow
+
     var body: some View {
-        if let r = model.resources, r.vms > 0 { Text(r.summary); Divider() }
-        ForEach(model.targets) { t in
-            Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
-                   isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
-                .disabled(model.working.contains(t.name) || t.state == "draining")
-            // Renders as a submenu; a running org picks up the new count within a few seconds.
-            Picker("    Runners", selection: Binding(get: { t.runners },
-                                                     set: { model.act(t.name, ["scale", t.name, String($0)]) })) {
-                ForEach(Array(Set(1...6).union([t.runners])).sorted(), id: \.self) { n in
-                    Text("\(n) runner\(n == 1 ? "" : "s")").tag(n)
-                }
-            }
-            .disabled(model.working.contains(t.name))
-            ForEach(t.vms) { v in
-                if let job = v.job {
-                    Menu("    ▶ \(job.name)\(job.repo.map { " · \($0)" } ?? "") · \(job.elapsed)") {
-                        Text(job.workflow.map { "\($0) · \(job.ref ?? "")" } ?? job.status)
-                        Text(v.usage)
-                        Divider()
-                        if let u = job.url, let url = URL(string: u) {
-                            Button("Open on GitHub") { NSWorkspace.shared.open(url) }
-                        }
-                        Button("Show Live Log") { runInTerminal("log-\(v.vm)", ["job-log", v.vm]) }
+        VStack(alignment: .leading, spacing: 0) {
+            header.padding(16)
+            Rectangle().fill(Brand.line).frame(height: 1)
+            if let st = model.stats { stats(st).padding(16); Rectangle().fill(Brand.line).frame(height: 1) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if model.targets.isEmpty {
+                        Text(model.error ?? "No orgs yet. Open Set Up to choose which orgs to serve.")
+                            .foregroundStyle(Brand.mute).fixedSize(horizontal: false, vertical: true)
                     }
-                } else {
-                    Text("    ○ \(v.state) runner · \(v.usage)")
-                }
+                    ForEach(model.targets) { orgRow($0) }
+                }.padding(16)
             }
-            if t.state == "draining" || t.state == "busy" {
-                Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
-            }
-            Divider()
+            .frame(maxHeight: 360)
+            Rectangle().fill(Brand.line).frame(height: 1)
+            footer.padding(.horizontal, 16).padding(.vertical, 12)
         }
-        if let e = model.error { Text(e).lineLimit(3) }
-        Divider()
-        Button("Start all") { model.act("all", ["start"]) }
-            .disabled(!model.targets.contains(where: { !$0.running }))
-        Button("Stop all now") { model.act("all", ["stop", "--now"]) }
-            .disabled(!model.targets.contains(where: \.running))
-        Button("Refresh") { model.refresh() }
-        Button("Set Up…") { openWindow(id: "setup"); NSApp.activate(ignoringOtherApps: true) }
-        Button("Open Log") { NSWorkspace.shared.open(home.appendingPathComponent("Library/Logs/tart-runner.log")) }
-        Button("Quit") { NSApplication.shared.terminate(nil) }
+        .frame(width: 380)
+        .background(Brand.night)
+        .foregroundStyle(Brand.ink)
+        .tint(Brand.gold)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                if let mark = Brand.mark { Image(nsImage: mark).resizable().frame(width: 26, height: 26).accessibilityHidden(true) }
+                Text("Tart Runner").font(.system(size: 15, weight: .bold))
+                Spacer()
+                Button("Set Up…") { openWindow(id: "setup"); NSApp.activate(ignoringOtherApps: true) }
+                    .buttonStyle(.plain).foregroundStyle(Brand.blue)
+            }
+            if let r = model.resources, r.vms > 0 {
+                Text(r.summary).font(.caption).foregroundStyle(Brand.mute)
+            }
+        }
+    }
+
+    /// The one bold element: jobs run, and what those minutes would have cost on GitHub-hosted runners.
+    private func stats(_ st: Stats) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 0) {
+                period("Today", st.today); period("This week", st.week)
+                period("This month", st.month); period("All time", st.all)
+            }
+            HStack {
+                Text("Jobs run, and their value as GitHub-hosted minutes").font(.caption2).foregroundStyle(Brand.mute)
+                Spacer()
+                Button("Full report") { runInTerminal("stats", ["stats"]) }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Brand.blue)
+            }
+        }
+    }
+
+    private func period(_ label: String, _ p: Stats.Period) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(Brand.mute)
+            Text("\(p.jobs)").font(.system(size: 20, weight: .bold)).monospacedDigit()
+            Text(String(format: "$%.2f", p.value)).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(Brand.gold)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label): \(p.jobs) jobs, worth \(String(format: "$%.2f", p.value))")
+    }
+
+    private func orgRow(_ t: Target) -> some View {
+        let busyWorking = model.working.contains(t.name)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.name).font(.system(size: 13, weight: .semibold))
+                    Text(t.running ? "\(t.state), \(t.busy_count) of \(t.runners) busy" : "off, \(t.runners) runner\(t.runners == 1 ? "" : "s")")
+                        .font(.caption).foregroundStyle(Brand.mute)
+                }
+                Spacer()
+                HStack(spacing: 0) {   // runner count; a running org applies it within seconds
+                    stepButton("minus", "Fewer runners for \(t.name)", disabled: t.runners <= 1 || busyWorking) {
+                        model.act(t.name, ["scale", t.name, String(t.runners - 1)])
+                    }
+                    Text("\(t.runners)").font(.system(size: 12, weight: .semibold)).monospacedDigit().frame(minWidth: 18)
+                    stepButton("plus", "More runners for \(t.name)", disabled: t.runners >= 99 || busyWorking) {
+                        model.act(t.name, ["scale", t.name, String(t.runners + 1)])
+                    }
+                }
+                .padding(.horizontal, 4).padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 6).stroke(Brand.line))
+                Toggle("", isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
+                    .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                    .disabled(busyWorking || t.state == "draining")
+                    .accessibilityLabel("Run \(t.name)")
+            }
+            ForEach(t.vms) { runnerRow($0) }
+            if t.state == "busy" || t.state == "draining" {
+                Button("Force stop (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Brand.mute)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Brand.surface))
+        .opacity(busyWorking ? 0.7 : 1)
+    }
+
+    private func stepButton(_ icon: String, _ label: String, disabled: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18) }
+            .buttonStyle(.plain).foregroundStyle(disabled ? Brand.line : Brand.ink).disabled(disabled)
+            .accessibilityLabel(label)
+    }
+
+    private func runnerRow(_ v: RunnerVM) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(v.job != nil ? Brand.gold : .clear).overlay(Circle().stroke(v.job != nil ? Brand.gold : Brand.mute, lineWidth: 1.5))
+                .frame(width: 8, height: 8).accessibilityHidden(true)
+            if let job = v.job {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(job.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Text([job.repo, job.elapsed, String(format: "%.1f GB", Double(v.mem_mb) / 1024)].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption2).foregroundStyle(Brand.mute).lineLimit(1)
+                }
+                .help([job.workflow, job.ref, v.usage].compactMap { $0 }.joined(separator: "\n"))
+                Spacer()
+                if let u = job.url, let url = URL(string: u) {
+                    iconButton("arrow.up.right.square", "Open \(job.name) on GitHub") { NSWorkspace.shared.open(url) }
+                }
+                iconButton("text.alignleft", "Show live log for \(job.name)") { runInTerminal("log-\(v.vm)", ["job-log", v.vm]) }
+            } else {
+                Text("\(v.state) runner").font(.caption).foregroundStyle(Brand.mute)
+                Spacer()
+                Text(v.usage).font(.caption2).foregroundStyle(Brand.mute).lineLimit(1)
+            }
+        }
+        .padding(.leading, 2)
+    }
+
+    private func iconButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: 12)) }
+            .buttonStyle(.plain).foregroundStyle(Brand.blue).help(label).accessibilityLabel(label)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 14) {
+            Button("Start all") { model.act("all", ["start"]) }
+                .disabled(!model.targets.contains(where: { !$0.running }))
+            Button("Stop all now") { model.act("all", ["stop", "--now"]) }
+                .disabled(!model.targets.contains(where: \.running))
+            Spacer()
+            Button("Open Log") { NSWorkspace.shared.open(home.appendingPathComponent("Library/Logs/tart-runner.log")) }
+            Button("Quit") { NSApplication.shared.terminate(nil) }
+        }
+        .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.blue)
     }
 }

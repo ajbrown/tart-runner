@@ -1,14 +1,16 @@
 # tart-runner
 
+**[Website and docs](https://ajbrown.github.io/tart-runner/)**
+
 Runs a GitHub Actions self-hosted runner on this laptop, giving each job its own throwaway Tart VM (`ghcr.io/cirruslabs/ubuntu-runner-arm64`). Each job goes through: clone a VM, register it as an `--ephemeral` runner, run one job, delete the VM, repeat.
 
 Three ways to control it, all backed by the same CLI:
 
 | Front end | What |
 |---|---|
-| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `resources`, `job-log <vm|org>`, `logs [n]`. Leave out the org to act on all of them. Setup: `doctor`, `install-deps`, `gh-login`, `init <targets>`, `link`, `install-rosetta`. |
-| `TartRunner.app` | Menu bar icon: for each org, an on/off toggle with its state, a Runners picker (1–6) and Force stop; plus Start all, Stop all now, Set Up… and Open Log |
-| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_resources`, `runner_logs {lines}` |
+| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `resources`, `stats [--json]`, `job-log <vm|org>`, `logs [n]`. Leave out the org to act on all of them. Setup: `doctor`, `install-deps`, `gh-login`, `init <targets>`, `link`, `install-rosetta`. |
+| `TartRunner.app` | Menu bar panel in Bluminal Labs' style: jobs run and their hosted value, what the runners cost this Mac, and for each org an on/off switch, a runner count, its running jobs (with GitHub and live-log buttons) and Force stop; plus Start all, Stop all now, Set Up… and Open Log |
+| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_resources`, `runner_stats`, `runner_logs {lines}` |
 
 Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop:
 
@@ -79,6 +81,10 @@ The setup window shows this command with the right path, plus a Copy button. Any
 - **MCP:** `runner_status` includes each job and its link, and `runner_resources` reports usage.
 
 Job details come from the runner's own output and, once per job, its job message inside the VM. CPU and memory come from each VM's macOS process, matched by its open disk image. Disk is how much each VM has grown past the shared base. CPU is ps-style, where 100 means one core.
+
+## What you get out of it
+
+`tart-runner stats` counts every job your Mac finishes, for today, this week (from Monday), this month and all time: jobs, passed, failed, run time, and **hosted value**, meaning what the same minutes would cost on GitHub-hosted Linux runners. GitHub bills each job per minute, rounded up, at `HOSTED_PRICE_PER_MIN` (default `$0.006`). It also shows a success-rate meter and a breakdown by org. The menu bar's **Jobs run** submenu shows the same numbers, `--json` gives them to scripts, and the MCP server's `runner_stats` tool gives them to agents. The history is kept in `~/Library/Application Support/tart-runner/jobs.jsonl`, one line per job.
 
 ## How it works
 

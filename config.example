@@ -5,3 +5,4 @@ IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 RUNNERS=1                      # concurrent jobs (VMs) per org; override one org with RUNNERS_<org>=N
 CPU=8                          # per VM
 MEMORY_MB=16384                # per VM
+HOSTED_PRICE_PER_MIN=0.006     # GitHub-hosted Linux rate, used to value jobs in `tart-runner stats`

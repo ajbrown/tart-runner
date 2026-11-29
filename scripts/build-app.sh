@@ -30,6 +30,7 @@ install -m 755 bin/tart-runner "$R/bin/tart-runner"
 install -m 755 vm/rosetta-setup.sh "$R/vm/rosetta-setup.sh"
 install -m 755 mcp/server.py "$R/mcp/server.py"
 install -m 644 config.example LICENSE "$R/"
+install -m 644 docs/assets/lettermark.svg "$R/lettermark.svg"   # brand mark for the menu panel
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
