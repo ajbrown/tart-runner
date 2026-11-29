@@ -93,8 +93,11 @@ struct Target: Decodable, Identifiable {
         Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in Task { @MainActor in self.refresh() } }
     }
 
-    func refresh() {
-        Task.detached {
+    func refresh() { Task { await reload() } }
+
+    /// Fetches status, resources and stats; awaitable so actions can hold their spinner until the UI is current.
+    func reload() async {
+        await Task.detached {
             let (out, code) = runCLI(["status", "--json"])
             let t = try? JSONDecoder().decode([Target].self, from: Data(out.utf8))
             let r = try? JSONDecoder().decode(Resources.self, from: Data(runCLI(["resources"]).0.utf8))
@@ -105,14 +108,37 @@ struct Target: Decodable, Identifiable {
                 self.resources = r
                 self.error = (code == 0 && t != nil) ? nil : out.trimmingCharacters(in: .whitespacesAndNewlines)
             }
+        }.value
+    }
+
+    /// Runs a CLI action; `working` (which shows a spinner) stays set until the refreshed status is on screen.
+    func act(_ key: String, _ args: [String], then: (() -> Void)? = nil) {
+        working.insert(key)
+        Task {
+            _ = await Task.detached { runCLI(args) }.value
+            await reload()
+            working.remove(key)
+            then?()
         }
     }
 
-    func act(_ key: String, _ args: [String]) {
-        working.insert(key)
-        Task.detached {
-            _ = runCLI(args)
-            await MainActor.run { self.working.remove(key); self.refresh() }
+    // Runner count: shown instantly, sent once clicks pause, so + + + is one change to 3 more.
+    @Published var pendingRunners: [String: Int] = [:]
+    private var scaleTasks: [String: Task<Void, Never>] = [:]
+
+    func runners(_ t: Target) -> Int { pendingRunners[t.name] ?? t.runners }
+
+    func scale(_ t: Target, by delta: Int) {
+        let n = min(99, max(1, runners(t) + delta))
+        pendingRunners[t.name] = n
+        scaleTasks[t.name]?.cancel()
+        scaleTasks[t.name] = Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            act(t.name, ["scale", t.name, String(n)]) { [weak self] in
+                // keep showing the new number unless another click changed it meanwhile
+                if self?.pendingRunners[t.name] == n { self?.pendingRunners[t.name] = nil }
+            }
         }
     }
 
@@ -376,9 +402,17 @@ enum Brand {
     static let mark: NSImage? = Bundle.main.url(forResource: "lettermark", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
 }
 
+private struct HeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 struct PanelView: View {
     @ObservedObject var model: Model
     @Environment(\.openWindow) private var openWindow
+    // A ScrollView has no natural height in a menu bar panel and collapses to zero,
+    // so measure the org list and size the scroll area to it (scrolling only past the cap).
+    @State private var listHeight: CGFloat = 120
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -392,9 +426,12 @@ struct PanelView: View {
                             .foregroundStyle(Brand.mute).fixedSize(horizontal: false, vertical: true)
                     }
                     ForEach(model.targets) { orgRow($0) }
-                }.padding(16)
+                }
+                .padding(16)
+                .background(GeometryReader { Color.clear.preference(key: HeightKey.self, value: $0.size.height) })
             }
-            .frame(maxHeight: 360)
+            .frame(height: min(listHeight, 460))
+            .onPreferenceChange(HeightKey.self) { listHeight = $0 }
             Rectangle().fill(Brand.line).frame(height: 1)
             footer.padding(.horizontal, 16).padding(.vertical, 12)
         }
@@ -450,22 +487,25 @@ struct PanelView: View {
 
     private func orgRow(_ t: Target) -> some View {
         let busyWorking = model.working.contains(t.name)
+        let pending = busyWorking || model.pendingRunners[t.name] != nil
+        let count = model.runners(t)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(t.name).font(.system(size: 13, weight: .semibold))
-                    Text(t.running ? "\(t.state), \(t.busy_count) of \(t.runners) busy" : "off, \(t.runners) runner\(t.runners == 1 ? "" : "s")")
+                    Text(t.running ? "\(t.state), \(t.busy_count) of \(count) busy" : "off, \(count) runner\(count == 1 ? "" : "s")")
                         .font(.caption).foregroundStyle(Brand.mute)
                 }
                 Spacer()
+                if pending {   // input received; waiting for the org to report back
+                    ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 14, height: 14)
+                        .accessibilityLabel("Updating \(t.name)")
+                }
                 HStack(spacing: 0) {   // runner count; a running org applies it within seconds
-                    stepButton("minus", "Fewer runners for \(t.name)", disabled: t.runners <= 1 || busyWorking) {
-                        model.act(t.name, ["scale", t.name, String(t.runners - 1)])
-                    }
-                    Text("\(t.runners)").font(.system(size: 12, weight: .semibold)).monospacedDigit().frame(minWidth: 18)
-                    stepButton("plus", "More runners for \(t.name)", disabled: t.runners >= 99 || busyWorking) {
-                        model.act(t.name, ["scale", t.name, String(t.runners + 1)])
-                    }
+                    stepButton("minus", "Fewer runners for \(t.name)", disabled: count <= 1) { model.scale(t, by: -1) }
+                    Text("\(count)").font(.system(size: 12, weight: .semibold)).monospacedDigit().frame(minWidth: 18)
+                        .foregroundStyle(model.pendingRunners[t.name] != nil ? Brand.gold : Brand.ink)
+                    stepButton("plus", "More runners for \(t.name)", disabled: count >= 99) { model.scale(t, by: 1) }
                 }
                 .padding(.horizontal, 4).padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: 6).stroke(Brand.line))
@@ -482,7 +522,6 @@ struct PanelView: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Brand.surface))
-        .opacity(busyWorking ? 0.7 : 1)
     }
 
     private func stepButton(_ icon: String, _ label: String, disabled: Bool, _ action: @escaping () -> Void) -> some View {
