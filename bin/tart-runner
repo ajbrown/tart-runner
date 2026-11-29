@@ -6,7 +6,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 CONF="${TART_RUNNER_CONFIG:-$HOME/.config/tart-runner/config}"
 # Defaults; override in $CONF (plain shell assignments).
-TARGETS="org:bluminal"                    # space-separated: org:<name> or repo:<owner>/<name>
+TARGETS="org:your-org"                    # space-separated: org:<name> or repo:<owner>/<name>
 LABELS="laptop"
 IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 CPU=8                                     # per VM; each enabled org keeps one VM up
@@ -205,6 +205,7 @@ status_json() { # one target
 cmd="${1:-status}"; shift || true
 now=""; picked=()
 for a in "$@"; do case "$a" in --now) now="--now" ;; --json) json=1 ;; all) ;; *) picked+=("$a") ;; esac; done
+[[ " $TARGETS " == *" org:your-org "* ]] && [ "$cmd" != logs ] && { echo "set TARGETS in $CONF first (still the org:your-org placeholder)" >&2; exit 2; }
 [ ${#picked[@]} -eq 0 ] && picked=($TARGETS)
 [ "$cmd" != logs ] && for t in "${picked[@]}"; do select_target "$t"; done   # fail fast on unknown names
 

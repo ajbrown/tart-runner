@@ -13,7 +13,7 @@ Three ways to control it, all backed by the same CLI:
 Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop and VM:
 
 ```bash
-TARGETS="org:bluminal org:hoopgenie"
+TARGETS="org:my-org org:another-org repo:me/side-project"
 ```
 
 ## Install
@@ -31,7 +31,7 @@ To launch the menu bar app at login, add it under System Settings â†’ General â†
 ## MCP (Orca bots / Claude Code)
 
 ```bash
-claude mcp add --scope user tart-runner -- /usr/bin/python3 ~/Projects/ajbrown/tart-runner/mcp/server.py
+claude mcp add --scope user tart-runner -- /usr/bin/python3 /path/to/tart-runner/mcp/server.py
 ```
 
 Any MCP client works the same way: it's a stdio server that uses only the Python standard library.
@@ -51,7 +51,7 @@ GitHub has no runner priority. Instead, add a small job that checks whether a `l
 ```yaml
 jobs:
   pick:
-    runs-on: arc-runner-set
+    runs-on: arc-runner-set          # your always-available fallback runners
     outputs:
       runner: ${{ steps.p.outputs.runner }}
     steps:
@@ -72,3 +72,7 @@ jobs:
 
 - Each enabled org keeps one VM up (`CPU`/`MEMORY_MB` each) and runs one job at a time.
 - Closing the lid pauses the VM. A job running at that moment will probably be marked lost by GitHub.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

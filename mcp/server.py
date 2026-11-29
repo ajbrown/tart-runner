@@ -7,7 +7,7 @@ import sys
 
 CLI = os.environ.get("TART_RUNNER_CLI", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "tart-runner"))
 
-ORG = {"type": "string", "description": "Org (or repo target) name, e.g. 'bluminal'. Omit for all configured orgs."}
+ORG = {"type": "string", "description": "Org (or repo target) name, e.g. 'my-org'. Omit for all configured orgs."}
 
 TOOLS = [
     {"name": "runner_status", "description": "State of the laptop GitHub Actions runner per org: stopped, starting, idle, busy, or draining.",
