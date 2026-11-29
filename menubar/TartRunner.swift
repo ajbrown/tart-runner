@@ -87,6 +87,8 @@ struct Target: Decodable, Identifiable {
             }
             if let e = model.error { Text(e).lineLimit(3) }
             Divider()
+            Button("Start all") { model.act("all", ["start"]) }
+                .disabled(!model.targets.contains(where: { !$0.running }))
             Button("Stop all now") { model.act("all", ["stop", "--now"]) }
                 .disabled(!model.targets.contains(where: \.running))
             Button("Refresh") { model.refresh() }
