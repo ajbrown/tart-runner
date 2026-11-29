@@ -1,0 +1,76 @@
+name: update-homebrew-cask
+
+# When a release is published, point the Homebrew cask in ajbrown/homebrew-tap at it.
+# Needs the HOMEBREW_TAP_TOKEN secret: a fine-grained token with Contents read/write on
+# ajbrown/homebrew-tap only.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to point the cask at, e.g. v0.1.1"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-cask
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Read the version and checksum from the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' isn't vX.Y.Z"; exit 1; }
+          version="${TAG#v}"
+          zip="TartRunner-$version.zip"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$zip" -p "$zip.sha256"
+          sha=$(awk '{print $1}' "$zip.sha256")
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::bad checksum file for $zip"; exit 1; }
+          # the published checksum must match the published zip
+          echo "$sha  $zip" | sha256sum -c -
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tap
+        uses: actions/checkout@v4
+        with:
+          repository: ajbrown/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Update and push the cask
+        working-directory: tap
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          SHA256: ${{ steps.release.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cask=Casks/tart-runner.rb
+          sed -i -E "s/^  version \"[^\"]+\"/  version \"$VERSION\"/; s/^  sha256 \"[0-9a-f]{64}\"/  sha256 \"$SHA256\"/" "$cask"
+          if ! grep -q "^  version \"$VERSION\"$" "$cask" || ! grep -q "^  sha256 \"$SHA256\"$" "$cask"; then
+            echo "::error::couldn't update $cask"; exit 1
+          fi
+          if git diff --quiet; then
+            echo "Cask is already at $VERSION; nothing to do."
+            exit 0
+          fi
+          git diff
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "tart-runner $VERSION"
+          git push
+          echo "### Cask updated to tart-runner $VERSION" >> "$GITHUB_STEP_SUMMARY"
