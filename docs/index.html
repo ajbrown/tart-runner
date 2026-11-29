@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tart Runner: GitHub Actions on your Mac</title>
+  <meta name="description" content="Run GitHub Actions jobs on your Mac in throwaway VMs, alongside the runners you already have. Close the lid and they take the jobs back. Free and open source.">
+  <meta property="og:title" content="Tart Runner: GitHub Actions on your Mac">
+  <meta property="og:description" content="Your Mac joins your CI pool: one throwaway VM per job, and nothing stalls when it leaves.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="assets/lettermark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <header class="site-head">
+    <div class="wrap">
+      <a class="brand" href="./"><img src="assets/lettermark.svg" alt="" width="28" height="28">Tart Runner</a>
+      <nav aria-label="Main">
+        <a href="guide.html">Docs</a>
+        <a href="https://github.com/ajbrown/tart-runner">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <h1>Your Mac joins your CI pool.</h1>
+        <p class="lede">Tart Runner runs GitHub Actions jobs on your Mac, one throwaway VM per job, alongside the runners you already have. Close the lid and they take the jobs back.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="https://github.com/ajbrown/tart-runner/releases/latest">Download for Mac</a>
+          <a class="btn btn-quiet" href="guide.html">Read the docs</a>
+          <p class="small">Apple silicon, macOS 13 or later. Signed and notarized. Free and open source under the MIT license.</p>
+        </div>
+
+        <div class="demo" id="demo">
+          <div class="demo-top">
+            <p>Jobs wait in one queue, and whichever runner is free takes the next one. Switch your Mac off: it finishes what it's running, and your existing pool carries on.</p>
+            <label class="switch">
+              <input type="checkbox" id="mac-on" checked>
+              <span class="track" aria-hidden="true"></span>
+              <span>This Mac is <span data-mac-state>on</span></span>
+            </label>
+          </div>
+          <div>
+            <p class="queue-label">Waiting for a runner</p>
+            <div class="queue" aria-label="Queued jobs"></div>
+          </div>
+          <div class="lanes">
+            <div class="lane pool">
+              <p class="lane-name"><strong>Existing pool</strong>, your Kubernetes or cloud runners</p>
+              <div class="slots"><div class="slot"></div><div class="slot"></div></div>
+            </div>
+            <div class="lane mac">
+              <p class="lane-name"><strong>This Mac</strong>, Tart Runner</p>
+              <div class="slots"><div class="slot"></div><div class="slot"></div></div>
+            </div>
+          </div>
+          <p class="counts">Waiting: <b data-c="waiting">0</b>&emsp;Finished by the pool: <b data-c="pool">0</b>&emsp;Finished by this Mac: <b data-c="mac">0</b></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap">
+        <h2>Every job gets a fresh VM</h2>
+        <p>Nothing carries over from one job to the next: no leftover caches, credentials or containers. Your Mac's own files stay out of reach.</p>
+        <ol class="steps">
+          <li><strong>Clone</strong><span>An instant copy of a base VM with the GitHub runner already installed.</span></li>
+          <li><strong>Register</strong><span>The VM joins your org as a one-job runner with your labels.</span></li>
+          <li><strong>Run</strong><span>It takes one job from the queue and runs it to the end.</span></li>
+          <li><strong>Delete</strong><span>The VM and its runner registration are removed, and the next one starts.</span></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap split">
+        <div>
+          <h2>See what every runner is doing</h2>
+          <p>The menu bar shows each job your Mac is running: its name, repository and how long it's been going. Open a job to jump to its log on GitHub, or stream the live output straight from its VM.</p>
+          <p>It also shows what the runners cost you right now in CPU, memory and disk, so you can turn one off before your next video call.</p>
+        </div>
+        <div class="menu-wrap" aria-label="Example of the Tart Runner menu" role="img">
+          <div class="menu">
+            <div class="row"><span class="muted">This Mac: 3 VMs, 2.4 of 12 cores, 18.6 GB RAM</span></div>
+            <hr>
+            <div class="row"><span class="check">✓</span>acme: busy (2/2 busy)</div>
+            <div class="row sub"><span class="dot"></span>unit tests<span class="muted">acme/api, 4m</span></div>
+            <div class="row sub hi"><span class="dot"></span>e2e<span class="muted">acme/web, 1m</span></div>
+            <div class="row"><span class="check">✓</span>widgets: idle (0/1 busy)</div>
+            <div class="row sub"><span class="dot idle"></span><span class="muted">idle runner, 0.7 GB RAM</span></div>
+            <hr>
+            <div class="row">Start all</div>
+            <div class="row">Stop all now</div>
+            <div class="row">Set Up…</div>
+          </div>
+          <div class="menu menu-flyout">
+            <div class="row"><span class="muted">ci, refs/pull/42/merge</span></div>
+            <div class="row"><span class="muted">CPU 180%, 6.2 GB RAM, +3 GB disk</span></div>
+            <hr>
+            <div class="row">Open on GitHub</div>
+            <div class="row">Show Live Log</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap">
+        <h2>Fits the CI you already run</h2>
+        <dl class="features">
+          <div>
+            <dt>Shares your existing queue</dt>
+            <dd>Give your Mac the same label as an existing runner pool, such as an Actions Runner Controller scale set, and it takes some of that pool's jobs. Or target it directly with <code>runs-on: laptop</code>.</dd>
+          </div>
+          <div>
+            <dt>Nothing waits on your laptop</dt>
+            <dd>When your Mac is off or asleep, it isn't in the pool, so jobs go to your other runners. Turning it off lets running jobs finish first.</dd>
+          </div>
+          <div>
+            <dt>Several orgs, several jobs at once</dt>
+            <dd>Serve any number of GitHub orgs or repositories, each with its own number of runners. Change the count from the menu bar while it runs.</dd>
+          </div>
+          <div>
+            <dt>Runs x86 tools too</dt>
+            <dd>With Rosetta, the VMs run Intel binaries and <code>linux/amd64</code> containers, so most jobs written for x86 runners work unchanged.</dd>
+          </div>
+          <div>
+            <dt>Set up in a few minutes</dt>
+            <dd>A setup window installs Tart, the GitHub CLI and jq through Homebrew or verified official downloads, signs you in to GitHub, and asks which orgs to serve.</dd>
+          </div>
+          <div>
+            <dt>Agents can run it</dt>
+            <dd>A built-in MCP server lets AI agents check what's running, start and stop runners, and change how many there are.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap">
+        <h2>Install</h2>
+        <ol class="install">
+          <li><a href="https://github.com/ajbrown/tart-runner/releases/latest">Download the latest release</a>, unzip it, and move <strong>TartRunner.app</strong> to Applications.</li>
+          <li>Open it. The setup window installs what's missing and signs you in to GitHub.</li>
+          <li>Enter the orgs to serve, then switch them on from the menu bar icon.</li>
+        </ol>
+        <p>Prefer a terminal? The app's command does the same setup:</p>
+<pre><code>tart-runner install-deps
+tart-runner gh-login
+tart-runner init org:my-org
+tart-runner start</code></pre>
+        <p><a href="guide.html">Read the full docs</a> for multiple orgs, sharing a runner pool, live logs and the MCP server.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <div class="wrap">
+      <a href="https://bluminal.com" aria-label="Made by Bluminal Labs"><img src="assets/logo.svg" alt="Bluminal Labs" width="130" height="26"></a>
+      <span><a href="guide.html">Docs</a>&emsp;<a href="https://github.com/ajbrown/tart-runner">GitHub</a>&emsp;<a href="https://github.com/ajbrown/tart-runner/blob/main/LICENSE">MIT license</a></span>
+    </div>
+  </footer>
+  <script src="assets/demo.js" defer></script>
+</body>
+</html>

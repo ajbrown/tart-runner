@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tart Runner docs</title>
+  <meta name="description" content="Install and run Tart Runner: GitHub Actions jobs on your Mac in throwaway VMs. Setup, multiple orgs, sharing a runner pool, live logs, MCP and troubleshooting.">
+  <link rel="icon" href="assets/lettermark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <header class="site-head">
+    <div class="wrap">
+      <a class="brand" href="./"><img src="assets/lettermark.svg" alt="" width="28" height="28">Tart Runner</a>
+      <nav aria-label="Main">
+        <a href="guide.html" aria-current="page">Docs</a>
+        <a href="https://github.com/ajbrown/tart-runner">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="wrap docs">
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ol>
+        <li><a href="#install">Install</a></li>
+        <li><a href="#setup">Setup</a></li>
+        <li><a href="#orgs">Orgs and runners</a></li>
+        <li><a href="#workflows">Using it in workflows</a></li>
+        <li><a href="#pool">Sharing a runner pool</a></li>
+        <li><a href="#watch">Seeing what's running</a></li>
+        <li><a href="#stats">Stats</a></li>
+        <li><a href="#x86">x86-64 jobs</a></li>
+        <li><a href="#mcp">AI agents (MCP)</a></li>
+        <li><a href="#commands">Command reference</a></li>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#faq">Troubleshooting</a></li>
+        <li><a href="#uninstall">Uninstall</a></li>
+        <li><a href="#source">Building from source</a></li>
+      </ol>
+    </nav>
+
+    <main class="prose">
+      <h1>Tart Runner docs</h1>
+      <p>Tart Runner runs GitHub Actions self-hosted runners on your Mac, giving each job its own throwaway <a href="https://tart.run">Tart</a> VM. You control it from the menu bar, the <code>tart-runner</code> command, or an MCP server for AI agents. All three use the same commands underneath.</p>
+
+      <h2 id="install">Install</h2>
+      <p>You need an Apple silicon Mac with macOS 13 or later, and admin access to the GitHub orgs you want to serve. Registering org runners requires it.</p>
+      <ol>
+        <li>Download <code>TartRunner-&lt;version&gt;.zip</code> from <a href="https://github.com/ajbrown/tart-runner/releases/latest">the latest release</a> and unzip it. To check the download, compare it with the release's <code>.sha256</code> file: <code>shasum -a 256 -c TartRunner-&lt;version&gt;.zip.sha256</code>.</li>
+        <li>Move <strong>TartRunner.app</strong> to <strong>Applications</strong>. Its background runners point at the app, so it needs to stay in one place.</li>
+        <li>Open it. Releases are signed by Bluminal Labs and notarized by Apple, so it opens like any other downloaded app. The setup window appears on first launch.</li>
+      </ol>
+      <p>To start it when you log in, add it under <strong>System Settings → General → Login Items</strong>.</p>
+
+      <h2 id="setup">Setup</h2>
+      <p>The setup window checks each requirement and has a button to fix anything that's missing. Reopen it any time with <strong>Set Up…</strong> in the menu.</p>
+      <table>
+        <thead><tr><th>Item</th><th>What happens</th></tr></thead>
+        <tbody>
+          <tr><td>App location</td><td>Offers to move the app to Applications if it's running from somewhere else, such as Downloads.</td></tr>
+          <tr><td>Tart, GitHub CLI and jq</td><td>Installs whatever is missing. With Homebrew it runs <code>brew install</code>, trusting only the <code>cirruslabs/cli/tart</code> formula, as Homebrew 7 requires for third-party formulas. Without Homebrew it downloads the official releases into <code>~/.local/bin</code>, checks their published SHA-256 checksums, and checks that <code>tart.app</code> is signed by Cirrus Labs. macOS 15 and later already include jq.</td></tr>
+          <tr><td>GitHub sign-in</td><td>Opens Terminal to sign in through your browser with the <code>admin:org</code> scope, plus <code>repo</code> if you serve individual repositories.</td></tr>
+          <tr><td>Orgs to serve</td><td>Type org names separated by commas, for example <code>my-org, other-org</code>, or <code>repo:owner/name</code> for a single repository.</td></tr>
+          <tr><td>Rosetta (optional)</td><td>Lets jobs run x86-64 tools and containers. See <a href="#x86">x86-64 jobs</a>.</td></tr>
+          <tr><td>tart-runner command (optional)</td><td>Puts <code>tart-runner</code> on your PATH so you can use it from a terminal.</td></tr>
+        </tbody>
+      </table>
+      <p>The same setup works from a terminal:</p>
+<pre><code>tart-runner doctor              # what's present and what's missing
+tart-runner install-deps        # set TART_RUNNER_NO_BREW=1 to skip Homebrew
+tart-runner gh-login
+tart-runner init org:my-org org:other-org
+tart-runner start</code></pre>
+      <p>The first start downloads the runner VM image, about 11 GB, and builds a base VM from it. That takes a few minutes; later starts take seconds.</p>
+
+      <h2 id="orgs">Orgs and runners</h2>
+      <p>Settings live in <code>~/.config/tart-runner/config</code>, a plain shell file. The setup window and <code>tart-runner init</code> write the org list for you.</p>
+<pre><code>TARGETS="org:my-org org:other-org repo:me/side-project"
+LABELS="laptop"          # labels every runner registers with
+RUNNERS=1                # jobs at once, per org
+RUNNERS_my_org=3         # override one org ("-" and "." in its name become "_")
+CPU=8                    # per VM
+MEMORY_MB=16384          # per VM
+HOSTED_PRICE_PER_MIN=0.006   # GitHub-hosted rate, used to value jobs in stats</code></pre>
+      <p>Each org runs on its own. Switch one on or off from its toggle in the menu bar, or with <code>tart-runner start my-org</code> and <code>tart-runner stop my-org</code>. Leave out the org to act on all of them.</p>
+      <p>Change how many jobs an org runs at once from its <strong>Runners</strong> menu, with <code>tart-runner scale my-org 3</code>, or with the <code>runner_scale</code> MCP tool. A running org applies the change within a few seconds. New runners start right away, and extra ones stop at once if idle or after their current job.</p>
+      <p class="note">Each runner is a VM with the CPU and memory above, even while it waits for a job. Keep <code>RUNNERS × MEMORY_MB</code> across all orgs well under your Mac's memory.</p>
+      <h3>Stopping</h3>
+      <p><code>stop</code> lets running jobs finish and stops idle runners right away. <code>stop --now</code>, or <strong>Force stop</strong> in the menu, stops everything immediately, so running jobs fail. Stopping deletes the VMs and removes their runner registrations from GitHub, so no offline runners pile up.</p>
+
+      <h2 id="workflows">Using it in workflows</h2>
+      <p>Your Mac's runners register with the labels in <code>LABELS</code>, plus GitHub's standard <code>self-hosted</code>, <code>Linux</code> and <code>ARM64</code>. To send a job only to your Mac:</p>
+<pre><code>jobs:
+  test:
+    runs-on: laptop</code></pre>
+      <p>Jobs that target only <code>laptop</code> wait whenever your Mac is off. Most teams prefer to share an existing pool instead, so nothing waits on a laptop.</p>
+
+      <h2 id="pool">Sharing a runner pool</h2>
+      <p>Give your Mac the label of a runner pool you already have, and it takes some of that pool's jobs whenever it's on. When it's off, the pool takes all of them, as before.</p>
+<pre><code>LABELS="laptop,cybertron"            # every org
+LABELS_my_org="laptop,cybertron"     # or just one org</code></pre>
+      <p>This works with an <a href="https://github.com/actions/actions-runner-controller">Actions Runner Controller</a> scale set: jobs that say <code>runs-on: cybertron</code> go to the scale set named <code>cybertron</code> or to your Mac, whichever is free first. New labels apply when that org restarts.</p>
+      <p class="note">Your Mac's VMs are arm64. Jobs that download Intel-only tools or use amd64-only images need Rosetta, which is on by default when it's installed. See <a href="#x86">x86-64 jobs</a>.</p>
+
+      <h2 id="watch">Seeing what's running</h2>
+      <ul>
+        <li><strong>Menu bar:</strong> each busy runner shows its job name, repository and running time. Open it for the workflow and branch, its CPU, memory and disk, <strong>Open on GitHub</strong> for the job's log page, and <strong>Show Live Log</strong>, which streams the step output from inside the VM in Terminal. The top line shows what all runners cost your Mac.</li>
+        <li><strong>Terminal:</strong> <code>tart-runner status</code> lists each runner's job, link and usage, and <code>--json</code> gives the same for scripts. <code>tart-runner resources</code> gives totals. <code>tart-runner job-log my-org</code> streams a running job's log.</li>
+        <li><strong>Log file:</strong> <code>~/Library/Logs/tart-runner.log</code> records every VM's clone, registration, job and cleanup. <strong>Open Log</strong> in the menu opens it.</li>
+      </ul>
+      <p>CPU is shown ps-style, where 100% means one core. Disk is how much each VM has grown past the shared base VM.</p>
+
+      <h2 id="stats">Stats</h2>
+      <p>Tart Runner counts every job your Mac finishes, so you can see what keeping it on is worth. Run <code>tart-runner stats</code>, or open <strong>Jobs run</strong> in the menu bar:</p>
+<pre><code>Tart Runner Gains
+════════════════════════════════════════════════════════════════════
+              Jobs  Passed  Failed  Other   Run time   Hosted value
+Today           12      11       1      0     1h 32m          $0.56
+This week       80      77       3      0     9h 41m          $3.52
+This month     312     301       9      2    38h 10m         $13.86
+All time       312     301       9      2    38h 10m         $13.86</code></pre>
+      <p><strong>Hosted value</strong> is what the same minutes would cost on GitHub-hosted Linux runners. GitHub bills each job per minute, rounded up, so that's how it's counted. The rate defaults to $0.006 per minute; set <code>HOSTED_PRICE_PER_MIN</code> in your config to match your plan. The report also shows a success rate and a breakdown by org. Use <code>stats --json</code> in scripts, or the <code>runner_stats</code> MCP tool.</p>
+      <p>Weeks start on Monday and all periods use your Mac's time zone. The history is one line per job in <code>~/Library/Application Support/tart-runner/jobs.jsonl</code>.</p>
+
+      <h2 id="x86">x86-64 jobs</h2>
+      <p>If Rosetta is installed on your Mac, every runner VM boots with <a href="https://developer.apple.com/documentation/virtualization/running_intel_binaries_in_linux_vms_with_rosetta">Rosetta for Linux</a>. Intel binaries, such as a tool's <code>linux_amd64</code> download, and <code>--platform linux/amd64</code> containers then run without changes. Install Rosetta from the setup window or with <code>tart-runner install-rosetta</code>.</p>
+      <p>Rosetta doesn't support AVX instructions, and Intel programs that need Intel system libraries outside a container won't find them. For those jobs, keep a real x86 runner, or make the workflow pick downloads by architecture with <code>uname -m</code>.</p>
+
+      <h2 id="mcp">AI agents (MCP)</h2>
+      <p>The app includes an MCP server, so agents such as Claude Code can watch and control your runners. The setup window shows this command with your app's exact path and a Copy button:</p>
+<pre><code>claude mcp add --scope user tart-runner -- /usr/bin/python3 /Applications/TartRunner.app/Contents/Resources/mcp/server.py</code></pre>
+      <table>
+        <thead><tr><th>Tool</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>runner_status {org}</code></td><td>Each org's state, plus every runner's job, link, CPU, memory and disk.</td></tr>
+          <tr><td><code>runner_start {org}</code></td><td>Starts an org, or all of them.</td></tr>
+          <tr><td><code>runner_stop {org, now}</code></td><td>Stops an org after running jobs finish, or right away with <code>now</code>.</td></tr>
+          <tr><td><code>runner_scale {org, count}</code></td><td>Sets how many jobs an org runs at once.</td></tr>
+          <tr><td><code>runner_resources</code></td><td>What all runners cost the Mac right now.</td></tr>
+          <tr><td><code>runner_stats</code></td><td>Jobs run, passed, failed, run time and hosted value, per period and per org.</td></tr>
+          <tr><td><code>runner_logs {lines}</code></td><td>The latest lines of the runner log.</td></tr>
+        </tbody>
+      </table>
+      <p>Any MCP client works the same way. It's a stdio server that uses only Python's standard library.</p>
+
+      <h2 id="commands">Command reference</h2>
+      <table>
+        <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>start [org]</code></td><td>Start runners for an org, or all orgs.</td></tr>
+          <tr><td><code>stop [org] [--now]</code></td><td>Stop after running jobs finish, or immediately with <code>--now</code>.</td></tr>
+          <tr><td><code>scale &lt;org&gt; &lt;count&gt;</code></td><td>Set how many jobs an org runs at once. Applies within seconds.</td></tr>
+          <tr><td><code>status [org] [--json]</code></td><td>State, jobs, links and resource use for each runner.</td></tr>
+          <tr><td><code>resources</code></td><td>Totals for this Mac, as JSON.</td></tr>
+          <tr><td><code>stats [--json]</code></td><td>Jobs run and their hosted value for today, this week, this month and all time.</td></tr>
+          <tr><td><code>job-log &lt;org | vm&gt;</code></td><td>Stream a running job's live log.</td></tr>
+          <tr><td><code>logs [lines]</code></td><td>The latest lines of the runner log.</td></tr>
+          <tr><td><code>doctor [--json]</code></td><td>Check what's installed and configured.</td></tr>
+          <tr><td><code>install-deps</code></td><td>Install Tart, the GitHub CLI and jq.</td></tr>
+          <tr><td><code>gh-login</code></td><td>Sign in to GitHub with the scopes runners need.</td></tr>
+          <tr><td><code>init &lt;targets…&gt;</code></td><td>Set the orgs and repositories to serve.</td></tr>
+          <tr><td><code>link</code></td><td>Put <code>tart-runner</code> in <code>~/.local/bin</code>.</td></tr>
+          <tr><td><code>install-rosetta</code></td><td>Install Rosetta for x86-64 jobs.</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="how">How it works</h2>
+      <ul>
+        <li>Starting an org installs a LaunchAgent for it, <code>org.tart-runner.&lt;org&gt;</code>. macOS restarts it if it crashes, and it starts one worker per runner.</li>
+        <li>Each worker loops: clone a VM from the shared base, boot it, register an ephemeral runner with your labels, run one job, then delete the VM and its registration.</li>
+        <li>The base VM is the Cirrus Labs Ubuntu runner image with the latest GitHub runner and the Rosetta setup added. It's rebuilt automatically when GitHub releases a new runner version.</li>
+        <li>Your GitHub sign-in stays on your Mac. Each runner gets only a short-lived registration token.</li>
+        <li>State is kept in <code>~/Library/Application Support/tart-runner/</code>, and the log in <code>~/Library/Logs/tart-runner.log</code>.</li>
+      </ul>
+
+      <h2 id="faq">Troubleshooting</h2>
+      <h3>A job failed when I closed the lid</h3>
+      <p>A sleeping Mac pauses its VMs, and GitHub gives up on runners it can't reach, so a job running at that moment usually fails. Re-run it. Idle runners are replaced automatically when the Mac wakes. Before closing the lid, use <strong>Stop all now</strong>, or turn orgs off so running jobs can finish.</p>
+      <h3>Jobs wait in "Queued" and never start</h3>
+      <p>Check that the job's <code>runs-on</code> label matches one in <code>LABELS</code>, and that the org is switched on. Jobs that target only <code>laptop</code> wait whenever your Mac is off. <a href="#pool">Sharing a pool</a> avoids that.</p>
+      <h3>"exec format error" or a tool won't run</h3>
+      <p>The job downloaded an Intel-only binary. Install Rosetta, then restart the org so new VMs start with it.</p>
+      <h3>"Runner version is deprecated" in the log</h3>
+      <p>GitHub refuses runners that are too old. Tart Runner rebuilds the base VM when a new runner is released, and restarting the org forces that check.</p>
+      <h3>The image download keeps starting over</h3>
+      <p>Tart deletes cached images when your disk is nearly full. Keep at least 40 GB free, then start the org again.</p>
+      <h3>Anything else</h3>
+      <p>Run <code>tart-runner doctor</code> and check <code>~/Library/Logs/tart-runner.log</code>. <a href="https://github.com/ajbrown/tart-runner/issues">Open an issue</a> with what you find.</p>
+
+      <h2 id="uninstall">Uninstall</h2>
+<pre><code>tart-runner stop --now                      # deletes VMs and runner registrations
+rm -f ~/Library/LaunchAgents/org.tart-runner.*.plist
+tart delete tart-runner-base
+rm -rf /Applications/TartRunner.app ~/.local/bin/tart-runner
+rm -rf ~/.config/tart-runner "$HOME/Library/Application Support/tart-runner" ~/Library/Logs/tart-runner.log</code></pre>
+      <p>Tart, the GitHub CLI and jq stay installed. Remove them separately if you don't need them, and run <code>tart prune --entries=caches</code> to delete the downloaded VM image.</p>
+
+      <h2 id="source">Building from source</h2>
+<pre><code>git clone https://github.com/ajbrown/tart-runner && cd tart-runner
+./install.sh                              # builds ~/Applications/TartRunner.app, links the CLI
+scripts/build-app.sh --zip 1.2.3          # dist/TartRunner-1.2.3.zip and its checksum
+scripts/build-app.sh --notarize 1.2.3     # also notarize with Apple and staple the ticket</code></pre>
+      <p>The build signs with the first <strong>Developer ID Application</strong> identity in your keychain, using hardened runtime and a secure timestamp, or with <code>SIGN_IDENTITY</code>. Without one it signs ad-hoc, which works locally. Notarizing needs a <code>notarytool</code> keychain profile, named <code>tart-runner</code> by default:</p>
+<pre><code>xcrun notarytool store-credentials tart-runner --key AuthKey_KEYID.p8 --key-id KEYID --issuer ISSUER-ID</code></pre>
+    </main>
+  </div>
+
+  <footer class="site-foot">
+    <div class="wrap">
+      <a href="https://bluminal.com" aria-label="Made by Bluminal Labs"><img src="assets/logo.svg" alt="Bluminal Labs" width="130" height="26"></a>
+      <span><a href="./">Home</a>&emsp;<a href="https://github.com/ajbrown/tart-runner">GitHub</a>&emsp;<a href="https://github.com/ajbrown/tart-runner/blob/main/LICENSE">MIT license</a></span>
+    </div>
+  </footer>
+</body>
+</html>
