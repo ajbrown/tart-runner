@@ -72,9 +72,18 @@ struct Target: Decodable, Identifiable {
                 Toggle("\(t.name): \(t.summary)\(model.working.contains(t.name) ? " …" : "")",
                        isOn: Binding(get: { t.running }, set: { _ in model.toggle(t) }))
                     .disabled(model.working.contains(t.name) || t.state == "draining")
+                // Renders as a submenu; a running org picks up the new count within a few seconds.
+                Picker("    Runners", selection: Binding(get: { t.runners },
+                                                         set: { model.act(t.name, ["scale", t.name, String($0)]) })) {
+                    ForEach(Array(Set(1...6).union([t.runners])).sorted(), id: \.self) { n in
+                        Text("\(n) runner\(n == 1 ? "" : "s")").tag(n)
+                    }
+                }
+                .disabled(model.working.contains(t.name))
                 if t.state == "draining" || t.state == "busy" {
                     Button("    Force stop \(t.name) (fails running jobs)") { model.act(t.name, ["stop", t.name, "--now"]) }
                 }
+                Divider()
             }
             if let e = model.error { Text(e).lineLimit(3) }
             Divider()

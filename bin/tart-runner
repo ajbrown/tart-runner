@@ -106,7 +106,8 @@ ensure_base() { # local copy of $IMAGE with the latest actions/runner; GitHub re
   log "base ready: runner $want"
 }
 
-draining() { [ -f "$TSTATE/drain" ]; }
+# org-wide drain (stop), or this worker retired by a scale-down
+draining() { [ -f "$TSTATE/drain" ] || { [ -n "${WORKER:-}" ] && [ -f "$TSTATE/drain.$WORKER" ]; }; }
 
 worker_term() {
   kill $(jobs -p) 2>/dev/null
@@ -152,16 +153,51 @@ worker() { # one runner slot; exits 0 when the org is draining
   done
 }
 
+desired_count() { # re-read the config so a scale takes effect without a restart
+  local n; n=$(env -i /bin/bash -c '. "$1" 2>/dev/null; v="RUNNERS_$2"; echo "${!v:-${RUNNERS:-1}}"' _ "$CONF" "${SLUG//[-.]/_}")
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] && echo "$n" || echo "$COUNT"
+}
+
+retire() { # scale down one worker: it stops after its current job, or now if idle
+  local i="$1" vm; touch "$TSTATE/drain.$i"; vm=$(cat "$TSTATE/vm.$i" 2>/dev/null)
+  log "scaling down: retiring runner #$i"
+  [ -n "$vm" ] && [ "$(gh_runner "$vm" | jq -r '.busy // false')" != "true" ] && destroy_vm "$vm"
+}
+
 cmd_loop() { # run by launchd; never call directly
-  local i vm pids=()
+  local i vm want; pids=()
   for vm in $(all_vms); do destroy_vm "$vm"; done   # leftovers from a crash or reboot
-  rm -f "$TSTATE"/vm "$TSTATE"/vm.* "$TSTATE/drain"
+  rm -f "$TSTATE"/vm "$TSTATE"/vm.* "$TSTATE"/drain "$TSTATE"/drain.*
   log "loop up: target=$TARGET runners=$COUNT labels=$LABELS image=$IMAGE"
-  for i in $(seq "$COUNT"); do "$SELF" worker "$TARGET" "$i" & pids+=($!); done
-  trap 'log "stopping"; kill -TERM "${pids[@]}" 2>/dev/null; wait; exit 0' TERM INT
-  wait            # returns once every worker has exited (a drain)
-  rm -f "$TSTATE/drain"; log "all runners drained, exiting"
-  exit 0
+  trap 'log "stopping"; for i in "${!pids[@]}"; do kill -TERM "${pids[$i]}" 2>/dev/null; done; wait; exit 0' TERM INT
+  while :; do
+    for i in "${!pids[@]}"; do   # reap workers that exited (drained, retired, or crashed)
+      kill -0 "${pids[$i]}" 2>/dev/null || { unset "pids[$i]"; rm -f "$TSTATE/drain.$i"; }
+    done
+    if draining; then
+      [ ${#pids[@]} -eq 0 ] && { rm -f "$TSTATE/drain"; log "all runners drained, exiting"; exit 0; }
+    else
+      want=$(desired_count)
+      [ "$want" != "$COUNT" ] && { log "runner count $COUNT -> $want"; COUNT=$want; }
+      for i in $(seq "$COUNT"); do   # start missing slots (also restarts a crashed worker)
+        [ -z "${pids[$i]:-}" ] && { "$SELF" worker "$TARGET" "$i" & pids[$i]=$!; }
+      done
+      for i in "${!pids[@]}"; do
+        [ "$i" -gt "$COUNT" ] && [ ! -f "$TSTATE/drain.$i" ] && retire "$i"
+      done
+    fi
+    nap 5
+  done
+}
+
+cmd_scale() { # set this org's runner count in the config; a running loop picks it up within seconds
+  local n="$1" var="RUNNERS_${SLUG//[-.]/_}"
+  [[ "$n" =~ ^[1-9][0-9]?$ ]] || { echo "runner count must be 1-99, got '$n'" >&2; exit 2; }
+  mkdir -p "$(dirname "$CONF")"; touch "$CONF"
+  if grep -q "^$var=" "$CONF"; then sed -i '' "s/^$var=[^ #]*/$var=$n/" "$CONF"
+  else echo "$var=$n" >> "$CONF"; fi
+  if loaded && [ -n "$(pid)" ]; then echo "$SLUG: runners set to $n (applying now)"
+  else echo "$SLUG: runners set to $n (applies on next start)"; fi
 }
 
 write_plist() {
@@ -246,7 +282,9 @@ case "$cmd" in
     else jq -r '.[] | "\(.name): \(.state)  \(.busy_count)/\(.runners) busy\(if (.vms|length) > 0 then "  vms=" + (.vms|map("\(.vm)(\(.state))")|join(",")) else "" end)  labels=\(.labels)"' <<<"$all"; fi ;;
   logs)   n=50; [ ${#picked[@]} -gt 0 ] && [[ "${picked[0]}" =~ ^[0-9]+$ ]] && n="${picked[0]}"
           tail -n "$n" "$LOG" 2>/dev/null ;;
+  scale)  [ ${#picked[@]} -eq 2 ] || { echo "usage: tart-runner scale <org> <count>" >&2; exit 2; }
+          select_target "${picked[0]}"; cmd_scale "${picked[1]}" ;;
   loop)   select_target "${picked[0]}"; cmd_loop ;;
   worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
-  *) echo "usage: tart-runner start [org] | stop [org] [--now] | status [org] [--json] | logs [lines]   (org defaults to all)" >&2; exit 2 ;;
+  *) echo "usage: tart-runner start [org] | stop [org] [--now] | scale <org> <count> | status [org] [--json] | logs [lines]   (org defaults to all)" >&2; exit 2 ;;
 esac

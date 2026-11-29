@@ -6,9 +6,9 @@ Three ways to control it, all backed by the same CLI:
 
 | Front end | What |
 |---|---|
-| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `status [org] [--json]`, `logs [n]`. Leave out the org to act on all of them. |
-| `TartRunner.app` | Menu bar icon: an on/off toggle and state for each org, Force stop, Stop all now, Open Log |
-| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_logs {lines}` |
+| `tart-runner` CLI | `start [org]`, `stop [org]` (waits for the current job), `stop [org] --now`, `scale <org> <count>`, `status [org] [--json]`, `logs [n]`. Leave out the org to act on all of them. |
+| `TartRunner.app` | Menu bar icon: for each org, an on/off toggle with its state, a Runners picker (1–6) and Force stop; plus Stop all now and Open Log |
+| `mcp/server.py` | MCP tools `runner_status {org}`, `runner_start {org}`, `runner_stop {org, now}`, `runner_scale {org, count}`, `runner_logs {lines}` |
 
 Serve several orgs (or repos) at once by listing them in the config. Each one runs its own loop:
 
@@ -23,7 +23,7 @@ RUNNERS=1               # default for every org
 RUNNERS_my_org=3        # my-org runs up to 3 jobs at once
 ```
 
-Restart that org (toggle it off and on, or `tart-runner stop my-org && tart-runner start my-org`) to apply a new count.
+Or change it while it runs: pick a count in the menu bar, run `tart-runner scale my-org 3`, or call the `runner_scale` MCP tool. Each one writes the config, and a running org applies the change within a few seconds. New runners start right away. Extra ones stop at once if idle, or after their current job if busy.
 
 ## Install
 

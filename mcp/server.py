@@ -16,6 +16,10 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"org": ORG}}},
     {"name": "runner_stop", "description": "Stop the laptop runner for an org (or all). By default a running job finishes first; now=true kills it (that job fails).",
      "inputSchema": {"type": "object", "properties": {"org": ORG, "now": {"type": "boolean", "default": False}}}},
+    {"name": "runner_scale", "description": "Set how many concurrent runners (VMs, one job each) an org keeps up. A running org applies it within seconds: extra runners start, surplus ones stop after their current job.",
+     "inputSchema": {"type": "object", "required": ["org", "count"],
+                     "properties": {"org": {"type": "string", "description": "Org (or repo target) name, e.g. 'my-org'."},
+                                    "count": {"type": "integer", "minimum": 1, "maximum": 99}}}},
     {"name": "runner_logs", "description": "Recent lines of the runner controller log.",
      "inputSchema": {"type": "object", "properties": {"lines": {"type": "integer", "default": 50, "minimum": 1, "maximum": 1000}}}},
 ]
@@ -37,6 +41,11 @@ def call_tool(name, args):
         return run_cli("start", *target)
     if name == "runner_stop":
         return run_cli("stop", *target, *(["--now"] if args.get("now") else []))
+    if name == "runner_scale":
+        count = args.get("count")
+        if not org or not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 99:
+            return "runner_scale needs org and an integer count from 1 to 99", True
+        return run_cli("scale", org, str(count))
     if name == "runner_logs":
         lines = int(args.get("lines", 50))
         return run_cli("logs", str(max(1, min(lines, 1000))))
