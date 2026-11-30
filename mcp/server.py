@@ -36,7 +36,8 @@ def run_cli(*args):
 
 def call_tool(name, args):
     org = str(args.get("org") or "").strip()
-    if org and not org.replace("-", "").replace("_", "").replace(".", "").replace(":", "").replace("/", "").isalnum():
+    # a leading "-" would reach the CLI as a flag: org="--now" means "stop every org now"
+    if org and (org.startswith("-") or not org.replace("-", "").replace("_", "").replace(".", "").replace(":", "").replace("/", "").isalnum()):
         return f"invalid org name: {org!r}", True
     target = [org] if org else []
     if name == "runner_status":

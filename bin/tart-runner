@@ -12,6 +12,7 @@ IMAGE="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 RUNNERS=1                                 # concurrent runners (VMs) per org; override one org with RUNNERS_<org>=N
 CPU=8                                     # per VM
 MEMORY_MB=16384                           # per VM
+MIN_FREE_GB=30                            # a runner waits to start its next VM while the Mac has less disk free
 HOSTED_PRICE_PER_MIN=0.006                # GitHub-hosted Linux rate, used by `stats` to value jobs run here
 TARGET=""
 [ -f "$CONF" ] && . "$CONF"
@@ -136,6 +137,8 @@ worker() { # one runner slot; exits 0 when the org is draining
   while :; do
     draining && { log "drained"; exit 0; }
     local vm="laptop-$SLUG-$WORKER-$(date +%s)"
+    # a job can grow its VM by ~20 GB; don't start one that could fill the Mac's disk
+    [ "$(df -g "$HOME" | awk 'NR==2 {print $4}')" -ge "$MIN_FREE_GB" ] || { log "under $MIN_FREE_GB GB disk free, waiting"; nap 60; continue; }
     lock_base
     ensure_base || { unlock_base; nap 60; continue; }
     echo "$vm" > "$VMFILE"

@@ -50,4 +50,8 @@ check "stats today value" "0.02" "$(jq -r .today.value <<<"$s")"                
 check "stats all time" "4 6 0.04" "$(jq -r '.all | "\(.jobs) \(.billed_min) \(.value)"' <<<"$s")"
 check "stats by org" "acme 2,widgets 2" "$(jq -r '[.by_org[] | "\(.org) \(.jobs)"] | sort | join(",")' <<<"$s")"
 
+# the MCP server refuses org names the CLI would read as flags
+mcp=$(/usr/bin/python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import server; print(server.call_tool("runner_stop", {"org": "--now"})[1])' "$(dirname "$CLI")/../mcp")
+check "mcp rejects --now as an org" "True" "$mcp"
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
