@@ -88,12 +88,20 @@ struct Target: Decodable, Identifiable {
     @Published var error: String?
     @Published var working: Set<String> = []
 
+    // Each refresh calls GitHub once per org: every 10s while the panel is open, every 60s for the icon otherwise.
+    var panelOpen = false { didSet { if panelOpen { refresh() } } }
+    private var lastRefresh = Date.distantPast
+
     init() {
         refresh()
-        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in Task { @MainActor in self.refresh() } }
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+            Task { @MainActor in
+                if self.panelOpen || Date().timeIntervalSince(self.lastRefresh) >= 59 { self.refresh() }
+            }
+        }
     }
 
-    func refresh() { Task { await reload() } }
+    func refresh() { lastRefresh = Date(); Task { await reload() } }
 
     /// Fetches status, resources and stats; awaitable so actions can hold their spinner until the UI is current.
     func reload() async {
@@ -135,9 +143,9 @@ struct Target: Decodable, Identifiable {
         scaleTasks[t.name] = Task {
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard !Task.isCancelled else { return }
-            act(t.name, ["scale", t.name, String(n)]) { [weak self] in
+            act(t.name, ["scale", t.name, String(n)]) {
                 // keep showing the new number unless another click changed it meanwhile
-                if self?.pendingRunners[t.name] == n { self?.pendingRunners[t.name] = nil }
+                if self.pendingRunners[t.name] == n { self.pendingRunners[t.name] = nil }
             }
         }
     }
@@ -356,6 +364,8 @@ struct SetupView: View {
     var body: some Scene {
         MenuBarExtra {
             PanelView(model: model)
+                .onAppear { model.panelOpen = true }
+                .onDisappear { model.panelOpen = false }
         } label: {
             MenuLabel(icon: model.icon)
         }

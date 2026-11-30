@@ -56,8 +56,9 @@ all_vms() { cat "$TSTATE"/vm "$TSTATE"/vm.* 2>/dev/null; }   # plain "vm" is the
 loaded() { launchctl print "gui/$UID/$LABEL_ID" >/dev/null 2>&1; }
 pid() { launchctl print "gui/$UID/$LABEL_ID" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
 
-gh_runners() { gh api "$API/actions/runners?per_page=100" --jq '.runners' 2>/dev/null || echo '[]'; }
+gh_runners() { gh api "$API/actions/runners?per_page=100" --jq '.runners' 2>/dev/null; }   # fails when GitHub can't be reached
 gh_runner() { gh_runners | jq -c --arg n "$1" '.[] | select(.name==$n)'; }
+busy_in() { [ -z "$1" ] || [ "$(jq -r --arg n "$2" '.[] | select(.name==$n) | .busy' <<<"$1")" = true ]; }   # <runners json> <vm>; no list = unknown = busy
 
 deregister() { # remove a runner by name (an ephemeral runner that never got a job lingers otherwise)
   local id; id=$(gh_runner "$1" | jq -r '.id // empty')
@@ -151,9 +152,10 @@ worker() { # one runner slot; exits 0 when the org is draining
       || { log "could not get registration token"; destroy_vm "$vm"; nap 60; continue; }
     log "registering $vm"
     # `&` keeps the trap responsive; tart exec ends when the ephemeral runner finishes its one job.
-    tart exec "$vm" bash -lc "cd ~/actions-runner && ./config.sh --unattended --ephemeral --disableupdate \
-      --url '$URL' --token '$token' --name '$vm' --labels '$LABELS' --replace >/dev/null && ./run.sh" 2>&1 \
-      | tee "$TSTATE/out.$WORKER" &
+    # The token goes in on stdin so it never shows in `ps` on this Mac.
+    printf '%s\n' "$token" | tart exec -i "$vm" bash -lc "read -r t && cd ~/actions-runner && ./config.sh --unattended \
+      --ephemeral --disableupdate --url '$URL' --token \"\$t\" --name '$vm' --labels '$LABELS' --replace >/dev/null \
+      && ./run.sh" 2>&1 | tee "$TSTATE/out.$WORKER" &
     local t0=$SECONDS; wait $!
     local took=$((SECONDS - t0))
     log "job done on $vm (${took}s)"
@@ -174,7 +176,8 @@ desired_count() { # re-read the config so a scale takes effect without a restart
 retire() { # scale down one worker: it stops after its current job, or now if idle
   local i="$1" vm; touch "$TSTATE/drain.$i"; vm=$(cat "$TSTATE/vm.$i" 2>/dev/null)
   log "scaling down: retiring runner #$i"
-  [ -n "$vm" ] && [ "$(gh_runner "$vm" | jq -r '.busy // false')" != "true" ] && destroy_vm "$vm"
+  local busy; [ -n "$vm" ] || return 0
+  busy=$(gh_runner "$vm" | jq -r '.busy // false') && [ "$busy" != true ] && destroy_vm "$vm"   # API down: let it finish
 }
 
 cmd_loop() { # run by launchd; never call directly
@@ -244,14 +247,12 @@ cmd_start() {
 cmd_stop() { # default: running jobs finish, idle runners stop now; --now: kill everything
   loaded || { echo "$SLUG: not running"; return; }
   local runners vm busy=0
-  runners=$(gh_runners)
-  for vm in $(all_vms); do
-    [ "$(jq -r --arg n "$vm" '.[] | select(.name==$n) | .busy' <<<"$runners")" = "true" ] && busy=$((busy + 1))
-  done
+  runners=$(gh_runners) || runners=""   # can't tell which runners are busy: treat them all as busy
+  for vm in $(all_vms); do busy_in "$runners" "$vm" && busy=$((busy + 1)); done
   if [ "${1:-}" != "--now" ] && [ "$busy" -gt 0 ]; then
     touch "$TSTATE/drain"
     for vm in $(all_vms); do   # idle or booting runners stop now; their workers see the drain flag and exit
-      [ "$(jq -r --arg n "$vm" '.[] | select(.name==$n) | .busy' <<<"$runners")" = "true" ] || destroy_vm "$vm"
+      busy_in "$runners" "$vm" || destroy_vm "$vm"
     done
     echo "$SLUG: draining, will stop after $busy running job$([ $busy -gt 1 ] && echo s)"
   else
@@ -263,9 +264,9 @@ cmd_stop() { # default: running jobs finish, idle runners stop now; --now: kill 
 
 status_json() { # one target
   local state vms="[]"
-  if ! loaded || [ -z "$(pid)" ]; then state="stopped"; rm -f "$TSTATE"/vm "$TSTATE"/vm.*
+  if ! loaded || [ -z "$(pid)" ]; then state="stopped"
   else
-    vms=$(gh_runners | jq -c --argjson names "$(all_vms | jq -R . | jq -sc .)" '
+    vms=$({ gh_runners || echo '[]'; } | jq -c --argjson names "$(all_vms | jq -R . | jq -sc .)" '
       [ $names[] as $n | (map(select(.name==$n))[0]) as $r
         | {vm:$n, state:(if $r == null or $r.status != "online" then "starting" elif $r.busy then "busy" else "idle" end)} ]')
     vms=$(enrich_vms "$vms")
@@ -543,7 +544,7 @@ cmd_init() { # tart-runner init org:<name> [repo:<owner>/<name> ...]
   done
   mkdir -p "$(dirname "$CONF")"
   [ -f "$CONF" ] || cp "$(dirname "$SELF")/../config.example" "$CONF" 2>/dev/null || : > "$CONF"
-  if grep -q '^TARGETS=' "$CONF"; then sed -i '' "s#^TARGETS=[^ #]*#TARGETS=\"$*\"#" "$CONF"
+  if grep -q '^TARGETS=' "$CONF"; then sed -i '' "s#^TARGETS=.*#TARGETS=\"$*\"#" "$CONF"
   else echo "TARGETS=\"$*\"" >> "$CONF"; fi
   echo "wrote TARGETS=\"$*\" to $CONF"
 }
