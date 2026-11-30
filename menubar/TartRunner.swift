@@ -97,8 +97,39 @@ struct Target: Decodable, Identifiable {
         Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
             Task { @MainActor in
                 if self.panelOpen || Date().timeIntervalSince(self.lastRefresh) >= 59 { self.refresh() }
+                if Date().timeIntervalSince(self.lastUpdateCheck) >= 86400 { await self.checkForUpdate() }
             }
         }
+    }
+
+    // Once a day, ask GitHub for the latest release. Only release builds (plain x.y.z) check; dev builds never nag.
+    @Published var update: String?
+    private var lastUpdateCheck = Date.distantPast
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+
+    func checkForUpdate() async {
+        lastUpdateCheck = Date()
+        guard Model.version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil,
+              let url = URL(string: "https://api.github.com/repos/ajbrown/tart-runner/releases/latest"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let tag = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["tag_name"] as? String
+        else { return }
+        let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        update = latest.compare(Model.version, options: .numeric) == .orderedDescending ? latest : nil
+    }
+
+    /// Homebrew installs upgrade in Terminal and relaunch; others get the release page.
+    func installUpdate() {
+        guard FileManager.default.fileExists(atPath: "/opt/homebrew/Caskroom/tart-runner") else {
+            NSWorkspace.shared.open(URL(string: "https://github.com/ajbrown/tart-runner/releases/latest")!); return
+        }
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("tart-runner-update.command")
+        try? """
+        #!/bin/bash
+        /opt/homebrew/bin/brew upgrade --cask ajbrown/tap/tart-runner && { pkill -x TartRunner; sleep 1; open -a TartRunner; }
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        NSWorkspace.shared.open(script)
     }
 
     func refresh() { lastRefresh = Date(); Task { await reload() } }
@@ -463,6 +494,10 @@ struct PanelView: View {
             }
             if let r = model.resources, r.vms > 0 {
                 Text(r.summary).font(.caption).foregroundStyle(Brand.mute)
+            }
+            if let v = model.update {
+                Button("Update available: \(Model.version) to \(v)") { model.installUpdate() }
+                    .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Brand.gold)
             }
         }
     }
