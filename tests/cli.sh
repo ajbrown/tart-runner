@@ -65,4 +65,20 @@ check "trouble reports a stuck worker" '[{"runner":1,"since":100,"reason":"only 
 tj=$(trouble_json '[{"vm":"laptop-x-2-1","state":"starting"}]')
 check "trouble keeps a runner not yet online" "1 2" "$(jq -r 'map(.runner) | join(" ")' <<<"$tj")"
 
+# a typo'd org name never reaches the config
+"$CLI" init org:acme. >/dev/null 2>&1
+check "init rejects org:acme." "org:acme org:widgets" "$(conf TARGETS)"
+
+# a broken config: the CLI says so, and a running loop keeps its runner count instead of dropping to 1
+cp "$TART_RUNNER_CONFIG" "$T/good"
+printf 'TARGETS="org:acme" org:widgets"\nRUNNERS_acme=5\n' > "$TART_RUNNER_CONFIG"
+out=$("$CLI" status 2>&1); rc=$?
+check "broken config exits 2" "2" "$rc"
+check "broken config is named" "1" "$(grep -c 'syntax error' <<<"$out")"
+eval "$(sed -n '/^desired_count()/,/^}/p' "$CLI")"
+CONF="$TART_RUNNER_CONFIG" SLUG=acme COUNT=4
+check "broken config keeps the count" "4" "$(desired_count)"
+cp "$T/good" "$TART_RUNNER_CONFIG"
+check "good config sets the count" "5" "$(desired_count)"
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
