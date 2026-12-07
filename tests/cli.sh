@@ -74,7 +74,7 @@ cp "$TART_RUNNER_CONFIG" "$T/good"
 printf 'TARGETS="org:acme" org:widgets"\nRUNNERS_acme=5\n' > "$TART_RUNNER_CONFIG"
 out=$("$CLI" status 2>&1); rc=$?
 check "broken config exits 2" "2" "$rc"
-check "broken config is named" "1" "$(grep -c 'syntax error' <<<"$out")"
+check "broken config is named" "1" "$(grep -c 'has a syntax error, fix it first' <<<"$out")"
 eval "$(sed -n '/^desired_count()/,/^}/p' "$CLI")"
 CONF="$TART_RUNNER_CONFIG" SLUG=acme COUNT=4
 check "broken config keeps the count" "4" "$(desired_count)"
