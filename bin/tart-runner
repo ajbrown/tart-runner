@@ -15,7 +15,11 @@ MEMORY_MB=16384                           # per VM
 MIN_FREE_GB=30                            # a runner waits to start its next VM while the Mac has less disk free
 HOSTED_PRICE_PER_MIN=0.006                # GitHub-hosted Linux rate, used by `stats` to value jobs run here
 TARGET=""
-[ -f "$CONF" ] && . "$CONF"
+if [ -f "$CONF" ]; then
+  # a half-sourced config silently falls back to the defaults above (placeholder org, 1 runner); refuse it instead
+  err=$(bash -n "$CONF" 2>&1) || { printf '%s has a syntax error, fix it first:\n%s\n' "$CONF" "$err" >&2; exit 2; }
+  . "$CONF"
+fi
 [ -n "$TARGET" ] && TARGETS="$TARGET"     # old single-target configs
 DEFAULT_LABELS="$LABELS"
 
@@ -184,7 +188,8 @@ worker() { # one runner slot; exits 0 when the org is draining
 }
 
 desired_count() { # re-read the config so a scale takes effect without a restart
-  local n; n=$(env -i /bin/bash -c '. "$1" 2>/dev/null; v="RUNNERS_$2"; echo "${!v:-${RUNNERS:-1}}"' _ "$CONF" "${SLUG//[-.]/_}")
+  # a config mid-edit or broken keeps the current count; reading it as "RUNNERS unset" would scale down to 1
+  local n; n=$(env -i /bin/bash -c '/bin/bash -n "$1" 2>/dev/null || exit 1; . "$1" 2>/dev/null; v="RUNNERS_$2"; echo "${!v:-${RUNNERS:-1}}"' _ "$CONF" "${SLUG//[-.]/_}")
   [[ "$n" =~ ^[1-9][0-9]*$ ]] && echo "$n" || echo "$COUNT"
 }
 
@@ -566,7 +571,8 @@ cmd_gh_login() {
 cmd_init() { # tart-runner init org:<name> [repo:<owner>/<name> ...]
   local t; [ $# -gt 0 ] || { echo "usage: tart-runner init org:<name> [org:<name> | repo:<owner>/<name> ...]" >&2; return 2; }
   for t in "$@"; do
-    [[ "$t" =~ ^(org:[A-Za-z0-9._-]+|repo:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$ ]] ||
+    # GitHub org and user names: letters, digits and inner hyphens only (so "hoopgenie." is a typo, not an org)
+    [[ "$t" =~ ^(org:[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?|repo:[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+)$ ]] ||
       { echo "bad target '$t' (want org:<name> or repo:<owner>/<name>)" >&2; return 2; }
   done
   mkdir -p "$(dirname "$CONF")"
