@@ -54,4 +54,15 @@ check "stats by org" "acme 2,widgets 2" "$(jq -r '[.by_org[] | "\(.org) \(.jobs)
 mcp=$(/usr/bin/python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import server; print(server.call_tool("runner_stop", {"org": "--now"})[1])' "$(dirname "$CLI")/../mcp")
 check "mcp rejects --now as an org" "True" "$mcp"
 
+# trouble: a worker that can't start is reported; one whose runner is online again is not
+eval "$(sed -n '/^trouble_json()/,/^}/p' "$CLI")"
+TSTATE="$T/trouble"; mkdir -p "$TSTATE"
+printf '100\tonly 20 GB disk free, needs 30\n' > "$TSTATE/trouble.1"
+printf '200\tVM did not boot\n' > "$TSTATE/trouble.2"; echo laptop-x-2-1 > "$TSTATE/vm.2"
+printf 'junk\n' > "$TSTATE/trouble.3"
+tj=$(trouble_json '[{"vm":"laptop-x-2-1","state":"idle"}]')
+check "trouble reports a stuck worker" '[{"runner":1,"since":100,"reason":"only 20 GB disk free, needs 30"}]' "$tj"
+tj=$(trouble_json '[{"vm":"laptop-x-2-1","state":"starting"}]')
+check "trouble keeps a runner not yet online" "1 2" "$(jq -r 'map(.runner) | join(" ")' <<<"$tj")"
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
