@@ -91,6 +91,7 @@ The setup window shows this command with the right path, plus a Copy button. Any
 - **Menu bar:** each busy runner shows its job name, repo and running time. Open it for the workflow and ref, its CPU, RAM and disk, **Open on GitHub** (the job's live log page), and **Show Live Log** (streams the step output from inside the VM in Terminal). A top line shows what all runners cost this Mac.
 - **CLI:** `tart-runner status` lists each runner's job, link and usage (`--json` for scripts). `tart-runner resources` gives totals. `tart-runner job-log <org>` streams the running job's log (or name a VM).
 - **MCP:** `runner_status` includes each job and its link, and `runner_resources` reports usage.
+- **Trouble starting:** when a runner keeps failing to start (low disk, base VM build, clone, boot, registration token, or the runner can't reach GitHub), the menu bar icon turns into a warning triangle and the org shows why and for how long. `tart-runner status` prints a `! can't start` line, and `status --json` and `runner_status` include a `trouble` list.
 
 Job details come from the runner's own output and, once per job, its job message inside the VM. CPU and memory come from each VM's macOS process, matched by its open disk image. Disk is how much each VM has grown past the shared base. CPU is ps-style, where 100 means one core.
 

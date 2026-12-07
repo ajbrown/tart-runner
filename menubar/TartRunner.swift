@@ -72,12 +72,25 @@ func runInTerminal(_ name: String, _ args: [String]) {
     NSWorkspace.shared.open(script)
 }
 
+/// A runner slot that keeps failing to start, and why (low disk, VM won't boot, can't reach GitHub…).
+struct Trouble: Decodable { let runner: Int, since: Double, reason: String }
+
 struct Target: Decodable, Identifiable {
     let name: String, target: String, state: String, vm: String, labels: String
     let runners: Int, busy_count: Int
     let vms: [RunnerVM]
+    let trouble: [Trouble]?   // optional: older CLIs don't report it
     var id: String { name }
     var running: Bool { state != "stopped" }
+    var troubled: Bool { running && !(trouble ?? []).isEmpty }
+    /// One line per distinct reason, e.g. "Can't start 4 runners: only 20 GB disk free, needs 30 · 2h"
+    var troubleLines: [String] {
+        Dictionary(grouping: trouble ?? [], by: \.reason).sorted { $0.key < $1.key }.map { reason, ts in
+            let mins = Int(Date().timeIntervalSince1970 - (ts.map(\.since).min() ?? 0)) / 60
+            let age = mins < 60 ? "\(mins)m" : "\(mins / 60)h \(mins % 60)m"
+            return "Can't start \(ts.count) runner\(ts.count == 1 ? "" : "s"): \(reason) · \(age)"
+        }
+    }
     var summary: String { running ? "\(state) (\(busy_count)/\(runners) busy)" : "\(state) (\(runners) runner\(runners == 1 ? "" : "s"))" }
 }
 
@@ -186,6 +199,7 @@ struct Target: Decodable, Identifiable {
     var icon: String {
         let states = Set(targets.map(\.state))
         if error != nil && targets.isEmpty { return "exclamationmark.triangle" }
+        if targets.contains(where: \.troubled) { return "exclamationmark.triangle.fill" }   // outranks busy: someone should look
         if states.contains("busy") { return "bolt.circle.fill" }
         if states.contains("idle") { return "bolt.horizontal.circle.fill" }
         if states.contains("starting") || states.contains("draining") { return "hourglass.circle" }
@@ -558,6 +572,13 @@ struct PanelView: View {
                     .toggleStyle(.switch).labelsHidden().controlSize(.small)
                     .disabled(busyWorking || t.state == "draining")
                     .accessibilityLabel("Run \(t.name)")
+            }
+            if t.troubled {
+                ForEach(t.troubleLines, id: \.self) { line in
+                    Label(line, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             ForEach(t.vms) { runnerRow($0) }
             if t.state == "busy" || t.state == "draining" {

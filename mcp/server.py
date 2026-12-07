@@ -10,7 +10,7 @@ CLI = os.environ.get("TART_RUNNER_CLI", os.path.join(os.path.dirname(os.path.abs
 ORG = {"type": "string", "description": "Org (or repo target) name, e.g. 'my-org'. Omit for all configured orgs."}
 
 TOOLS = [
-    {"name": "runner_status", "description": "State of the laptop GitHub Actions runners per org: stopped, starting, idle, busy, or draining, with runner count and busy_count. Each VM includes its CPU, memory and disk, and when busy its job: name, status, repo, workflow, ref, and a url to the job's live log on GitHub.",
+    {"name": "runner_status", "description": "State of the laptop GitHub Actions runners per org: stopped, starting, idle, busy, or draining, with runner count and busy_count. Each VM includes its CPU, memory and disk, and when busy its job: name, status, repo, workflow, ref, and a url to the job's live log on GitHub. A trouble list names runners that keep failing to start, with the reason (such as low disk) and since when.",
      "inputSchema": {"type": "object", "properties": {"org": ORG}}},
     {"name": "runner_start", "description": "Start the laptop runner for an org (or all) so it begins taking GitHub Actions jobs.",
      "inputSchema": {"type": "object", "properties": {"org": ORG}}},

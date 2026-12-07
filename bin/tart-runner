@@ -120,6 +120,14 @@ ensure_base() { # local copy of $IMAGE with the latest actions/runner; GitHub re
   log "base ready: runner $runner (recipe $BASE_RECIPE)"
 }
 
+# A worker that can't start its runner writes trouble.<n> ("<since epoch>\t<reason>") so status and the menu bar can say why.
+# The first failure's time is kept while the reason updates; the file goes once a runner connects to GitHub.
+trouble() {
+  local f="$TSTATE/trouble.$WORKER" since; since=$(cut -f1 "$f" 2>/dev/null)
+  printf '%s\t%s\n' "${since:-$(date +%s)}" "$*" > "$f"
+}
+untrouble() { rm -f "$TSTATE/trouble.$WORKER"; }
+
 # org-wide drain (stop), or this worker retired by a scale-down
 draining() { [ -f "$TSTATE/drain" ] || { [ -n "${WORKER:-}" ] && [ -f "$TSTATE/drain.$WORKER" ]; }; }
 
@@ -128,6 +136,7 @@ worker_term() {
   destroy_vm "$(cat "$VMFILE" 2>/dev/null)"
   owns_lock && tart stop --timeout 5 "$BASE" >/dev/null 2>&1
   unlock_base
+  untrouble
   exit 0
 }
 
@@ -135,24 +144,26 @@ worker() { # one runner slot; exits 0 when the org is draining
   WORKER="$1"; VMFILE="$TSTATE/vm.$1"
   trap worker_term TERM INT
   while :; do
-    draining && { log "drained"; exit 0; }
-    local vm="laptop-$SLUG-$WORKER-$(date +%s)"
+    draining && { log "drained"; untrouble; exit 0; }
+    local vm="laptop-$SLUG-$WORKER-$(date +%s)" free
     # a job can grow its VM by ~20 GB; don't start one that could fill the Mac's disk
-    [ "$(df -g "$HOME" | awk 'NR==2 {print $4}')" -ge "$MIN_FREE_GB" ] || { log "under $MIN_FREE_GB GB disk free, waiting"; nap 60; continue; }
+    free=$(df -g "$HOME" | awk 'NR==2 {print $4}')
+    [ "$free" -ge "$MIN_FREE_GB" ] || { log "under $MIN_FREE_GB GB disk free, waiting"
+      trouble "only $free GB disk free, needs $MIN_FREE_GB"; nap 60; continue; }
     lock_base
-    ensure_base || { unlock_base; nap 60; continue; }
+    ensure_base || { unlock_base; trouble "could not prepare the base VM"; nap 60; continue; }
     echo "$vm" > "$VMFILE"
     log "cloning $vm"
     bg tart clone "$BASE" "$vm"; local rc=$?
     unlock_base
-    [ $rc -ne 0 ] && { log "clone failed"; rm -f "$VMFILE"; nap 30; continue; }
+    [ $rc -ne 0 ] && { log "clone failed"; trouble "could not clone a VM"; rm -f "$VMFILE"; nap 30; continue; }
     tart set "$vm" --cpu "$CPU" --memory "$MEMORY_MB"
     tart run "$vm" --no-graphics ${ROSETTA_ARGS[@]+"${ROSETTA_ARGS[@]}"} >/dev/null 2>&1 &
-    wait_exec "$vm" || { log "VM never came up"; destroy_vm "$vm"; nap 30; continue; }
+    wait_exec "$vm" || { log "VM never came up"; trouble "VM did not boot"; destroy_vm "$vm"; nap 30; continue; }
     draining && { destroy_vm "$vm"; continue; }   # don't register a runner we are about to stop
 
     local token; token=$(gh api -X POST "$API/actions/runners/registration-token" --jq .token) \
-      || { log "could not get registration token"; destroy_vm "$vm"; nap 60; continue; }
+      || { log "could not get registration token"; trouble "could not get a registration token from GitHub"; destroy_vm "$vm"; nap 60; continue; }
     log "registering $vm"
     # `&` keeps the trap responsive; tart exec ends when the ephemeral runner finishes its one job.
     # The token goes in on stdin so it never shows in `ps` on this Mac.
@@ -164,9 +175,10 @@ worker() { # one runner slot; exits 0 when the org is draining
     log "job done on $vm (${took}s)"
     record_job "$vm" "$TSTATE/out.$WORKER"
     destroy_vm "$vm"
+    grep -q "Listening for Jobs" "$TSTATE/out.$WORKER" && untrouble   # it reached GitHub: starting works
     # a runner that exits fast without ever running a job failed to connect; back off instead of churning VMs
     if [ "$took" -lt 20 ] && ! grep -q "Running job" "$TSTATE/out.$WORKER" && ! draining; then
-      log "runner exited without a job; backing off 60s"; nap 60
+      log "runner exited without a job; backing off 60s"; trouble "runner could not connect to GitHub"; nap 60
     fi
   done
 }
@@ -186,12 +198,12 @@ retire() { # scale down one worker: it stops after its current job, or now if id
 cmd_loop() { # run by launchd; never call directly
   local i vm want; pids=()
   for vm in $(all_vms); do destroy_vm "$vm"; done   # leftovers from a crash or reboot
-  rm -f "$TSTATE"/vm "$TSTATE"/vm.* "$TSTATE"/drain "$TSTATE"/drain.*
+  rm -f "$TSTATE"/vm "$TSTATE"/vm.* "$TSTATE"/drain "$TSTATE"/drain.* "$TSTATE"/trouble.*
   log "loop up: target=$TARGET runners=$COUNT labels=$LABELS image=$IMAGE"
   trap 'log "stopping"; for i in "${!pids[@]}"; do kill -TERM "${pids[$i]}" 2>/dev/null; done; wait; exit 0' TERM INT
   while :; do
     for i in "${!pids[@]}"; do   # reap workers that exited (drained, retired, or crashed)
-      kill -0 "${pids[$i]}" 2>/dev/null || { unset "pids[$i]"; rm -f "$TSTATE/drain.$i"; }
+      kill -0 "${pids[$i]}" 2>/dev/null || { unset "pids[$i]"; rm -f "$TSTATE/drain.$i" "$TSTATE/trouble.$i"; }
     done
     if draining; then
       [ ${#pids[@]} -eq 0 ] && { rm -f "$TSTATE/drain"; log "all runners drained, exiting"; exit 0; }
@@ -265,21 +277,33 @@ cmd_stop() { # default: running jobs finish, idle runners stop now; --now: kill 
   fi
 }
 
+trouble_json() { # <vms json>: [{runner, since, reason}] for workers that can't start a runner; one already online is fine
+  local f i since reason
+  for f in "$TSTATE"/trouble.*; do
+    i=${f##*.}; [[ "$i" =~ ^[0-9]+$ ]] || continue
+    IFS=$'\t' read -r since reason < "$f" && [[ "$since" =~ ^[0-9]+$ ]] || continue
+    jq -nc --argjson i "$i" --argjson since "$since" --arg reason "$reason" --arg vm "$(cat "$TSTATE/vm.$i" 2>/dev/null)" \
+      '{runner:$i, since:$since, reason:$reason, vm:$vm}'
+  done | jq -sc --argjson vms "$1" '[ .[] | . as $t
+    | select([$vms[] | select(.vm == $t.vm and (.state == "idle" or .state == "busy"))] | length == 0) | del(.vm) ]'
+}
+
 status_json() { # one target
-  local state vms="[]"
+  local state vms="[]" trouble="[]"
   if ! loaded || [ -z "$(pid)" ]; then state="stopped"
   else
     vms=$({ gh_runners || echo '[]'; } | jq -c --argjson names "$(all_vms | jq -R . | jq -sc .)" '
       [ $names[] as $n | (map(select(.name==$n))[0]) as $r
         | {vm:$n, state:(if $r == null or $r.status != "online" then "starting" elif $r.busy then "busy" else "idle" end)} ]')
     vms=$(enrich_vms "$vms")
+    trouble=$(trouble_json "$vms")
     if [ -f "$TSTATE/drain" ]; then state="draining"
     else state=$(jq -r 'map(.state) as $s | if ($s|index("busy")) then "busy" elif ($s|index("idle")) then "idle" else "starting" end' <<<"$vms"); fi
   fi
   jq -nc --arg slug "$SLUG" --arg target "$TARGET" --arg state "$state" --arg labels "$LABELS" \
-    --argjson count "$COUNT" --argjson vms "$vms" \
+    --argjson count "$COUNT" --argjson vms "$vms" --argjson trouble "$trouble" \
     '{name:$slug, target:$target, state:$state, labels:$labels, runners:$count,
-      busy_count:($vms|map(select(.state=="busy"))|length), vms:$vms,
+      busy_count:($vms|map(select(.state=="busy"))|length), vms:$vms, trouble:$trouble,
       vm:($vms[0].vm // ""), busy:($vms|any(.state=="busy"))}'
 }
 
@@ -623,7 +647,9 @@ case "$cmd" in
     if [ -n "${json:-}" ]; then echo "$all"
     else jq -r '.[] | "\(.name): \(.state)  \(.busy_count)/\(.runners) busy  labels=\(.labels)",
                      (.vms[] | "  \(.vm)  \(.state)  cpu \(.cpu)%  mem \(.mem_mb / 1024 * 10 | round / 10) GB  disk +\(.disk_added_gb) GB"
-                               + (if .job then "\n    \(.job.name) [\(.job.status)] \(.job.repo // "") \(.job.url // "")" else "" end))' <<<"$all"; fi ;;
+                               + (if .job then "\n    \(.job.name) [\(.job.status)] \(.job.repo // "") \(.job.url // "")" else "" end)),
+                     (.trouble | group_by(.reason)[] | "  ! can'"'"'t start \(length) runner\(if length > 1 then "s" else "" end): \(.[0].reason)"
+                               + " (for \((now - (map(.since) | min)) / 60 | floor) min)")' <<<"$all"; fi ;;
   resources) scan_host; cmd_resources ;;
   stats)  cmd_stats ;;
   job-log) [ ${#picked[@]} -eq 1 ] || { echo "usage: tart-runner job-log <vm | org>" >&2; exit 2; }
