@@ -41,7 +41,11 @@ brew trust --cask ajbrown/tap/tart-runner     # Homebrew 7+ loads third-party ca
 brew install --cask ajbrown/tap/tart-runner
 ```
 
-Then open Tart Runner from Applications and continue at step 3. The cask also puts `tart-runner` on your PATH. Update with `brew upgrade --cask tart-runner`. Uninstalling stops your runners first, and `--zap` also removes settings, job history and logs.
+Then open Tart Runner from Applications and continue at step 3. The cask also puts `tart-runner` on your PATH. Update with `brew upgrade --cask tart-runner`. Uninstalling stops your runners, and `--zap` also removes settings, job history and logs.
+
+Updating leaves your runners on and their jobs running. Runners that are already going keep the version they started with; to move them to the new one, run `tart-runner stop`, then `tart-runner start`, when it suits you.
+
+**Updating from 0.2.2 or older** is the exception: those versions stop every runner and cancel its job when Homebrew replaces them, and nothing starts them again. Update while no job is running, then run `tart-runner start` (or switch your orgs back on in the menu bar).
 
 **Or download it:**
 

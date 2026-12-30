@@ -1,6 +1,7 @@
 name: update-homebrew-cask
 
-# When a release is published, point the Homebrew cask in ajbrown/homebrew-tap at it.
+# When a release is published, copy packaging/homebrew/tart-runner.rb to ajbrown/homebrew-tap as the
+# cask, with the release's version and checksum.
 # Needs the HOMEBREW_TAP_TOKEN secret: a fine-grained token with Contents read/write on
 # ajbrown/homebrew-tap only.
 
@@ -45,6 +46,12 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Check out the cask's source at the release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+
       - name: Check out the tap
         uses: actions/checkout@v4
         with:
@@ -60,6 +67,9 @@ jobs:
         run: |
           set -euo pipefail
           cask=Casks/tart-runner.rb
+          # the whole cask comes from this repo, so its install and uninstall steps always match the app
+          # it installs; releases older than the template only get their version and checksum set
+          [ -f ../src/packaging/homebrew/tart-runner.rb ] && cp ../src/packaging/homebrew/tart-runner.rb "$cask"
           sed -i -E "s/^  version \"[^\"]+\"/  version \"$VERSION\"/; s/^  sha256 \"[0-9a-f]{64}\"/  sha256 \"$SHA256\"/" "$cask"
           if ! grep -q "^  version \"$VERSION\"$" "$cask" || ! grep -q "^  sha256 \"$SHA256\"$" "$cask"; then
             echo "::error::couldn't update $cask"; exit 1

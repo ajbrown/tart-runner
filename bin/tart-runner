@@ -282,6 +282,20 @@ cmd_stop() { # default: running jobs finish, idle runners stop now; --now: kill 
   fi
 }
 
+cmd_uninstall_hook() { # the Homebrew cask runs this before it removes the app
+  # Homebrew runs a cask's uninstall steps for upgrade and reinstall too, and tells the script nothing
+  # about which it is. So wait for Homebrew (our parent) to finish and look at what it left: if the app
+  # is gone it was an uninstall, so stop everything; if it is back, runners carry on untouched.
+  # This shell already holds the whole script, so it still works once the file is deleted.
+  local brew=$PPID t
+  (
+    trap '' HUP
+    while kill -0 "$brew" 2>/dev/null; do sleep 2; done
+    [ -e "$SELF" ] && exit 0
+    for t in $TARGETS; do select_target "$t"; log "uninstalled: stopping"; cmd_stop --now; rm -f "$PLIST"; done
+  ) </dev/null >>"$LOG" 2>&1 &   # detached, or Homebrew would wait on our output
+}
+
 trouble_json() { # <vms json>: [{runner, since, reason}] for workers that can't start a runner; one already online is fine
   local f i since reason
   for f in "$TSTATE"/trouble.*; do
@@ -664,6 +678,7 @@ case "$cmd" in
           tail -n "$n" "$LOG" 2>/dev/null ;;
   scale)  [ ${#picked[@]} -eq 2 ] || { echo "usage: tart-runner scale <org> <count>" >&2; exit 2; }
           select_target "${picked[0]}"; cmd_scale "${picked[1]}" ;;
+  uninstall-hook) cmd_uninstall_hook ;;   # run by the Homebrew cask; never call directly
   loop)   select_target "${picked[0]}"; cmd_loop ;;
   worker) select_target "${picked[0]}"; worker "${picked[1]}" ;;   # started by loop; never call directly
   *) cat >&2 <<'USAGE'

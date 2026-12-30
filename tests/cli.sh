@@ -81,4 +81,29 @@ check "broken config keeps the count" "4" "$(desired_count)"
 cp "$T/good" "$TART_RUNNER_CONFIG"
 check "good config sets the count" "5" "$(desired_count)"
 
+# uninstall-hook (the Homebrew cask's uninstall step): Homebrew runs it for upgrades too, so it waits for
+# its parent (Homebrew) to exit and stops runners only if the app, here a copy of the CLI, is then gone
+cat > "$T/.local/bin/launchctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T/launchctl.calls"
+EOF
+chmod +x "$T/.local/bin/launchctl"
+echo 'TARGETS="org:acme org:widgets"' > "$TART_RUNNER_CONFIG"
+mkdir -p "$T/app" "$T/Library/LaunchAgents" "$T/Library/Logs"; cp "$CLI" "$T/app/tart-runner"
+touch "$T/Library/LaunchAgents/org.tart-runner.acme.plist"
+booted() { cat "$T/launchctl.calls" 2>/dev/null | grep -c '^bootout '; }
+brew() { /bin/bash -c '"$1" uninstall-hook; echo returned > "$2"; sleep "$3"' _ "$T/app/tart-runner" "$T/returned" "$1"; }   # a parent that outlives the hook
+hook_done() { for _ in $(seq 20); do pgrep -f "$T/app/tart-runner uninstall-hook" >/dev/null || return 0; sleep 1; done; }
+
+brew 0; hook_done   # upgrade or reinstall: the app is there when Homebrew exits
+check "upgrade leaves runners alone" "0" "$(booted)"
+
+rm -f "$T/returned"; brew 6 & sleep 3   # uninstall: the app is deleted while Homebrew still runs
+check "hook returns at once" "returned" "$(cat "$T/returned" 2>/dev/null)"
+rm "$T/app/tart-runner"; sleep 1
+check "uninstall waits for Homebrew to finish" "0" "$(booted)"
+wait; hook_done
+check "uninstall stops every org" "2" "$(booted)"
+check "uninstall removes the launch agents" "0" "$(ls "$T/Library/LaunchAgents" | wc -l | tr -d ' ')"
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
