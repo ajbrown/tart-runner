@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Tart Runner app icon: a fruit tart seen from above, with the menu bar's "running" bolt.
+       Full-bleed artwork; scripts/make-icon.swift adds the macOS rounded-square mask, margin and shadow. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34347A"/><stop offset="1" stop-color="#111130"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="-260" y1="-330" x2="260" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FBE29A"/><stop offset=".5" stop-color="#EDB445"/><stop offset="1" stop-color="#C48A22"/>
+    </linearGradient>
+    <radialGradient id="jam" cx=".38" cy=".3" r=".85">
+      <stop offset="0" stop-color="#FF6B86"/><stop offset=".55" stop-color="#D42455"/><stop offset="1" stop-color="#8E1238"/>
+    </radialGradient>
+    <path id="bolt" d="M58 -199L-110 31H-16L-58 199L110 -31H16Z" stroke-width="34" stroke-linejoin="round"/>
+  </defs>
+
+  <g transform="translate(512 512)">
+    <circle r="372" cy="26" fill="#0B0B24" opacity=".4"/>
+    <!-- fluted crust: 16 scallops around a disc, with a ridge between each pair -->
+    <g fill="url(#gold)">
+      <circle r="330"/>
+      <circle cx="0.0" cy="-318.0" r="70"/>
+      <circle cx="121.7" cy="-293.8" r="70"/>
+      <circle cx="224.9" cy="-224.9" r="70"/>
+      <circle cx="293.8" cy="-121.7" r="70"/>
+      <circle cx="318.0" cy="-0.0" r="70"/>
+      <circle cx="293.8" cy="121.7" r="70"/>
+      <circle cx="224.9" cy="224.9" r="70"/>
+      <circle cx="121.7" cy="293.8" r="70"/>
+      <circle cx="0.0" cy="318.0" r="70"/>
+      <circle cx="-121.7" cy="293.8" r="70"/>
+      <circle cx="-224.9" cy="224.9" r="70"/>
+      <circle cx="-293.8" cy="121.7" r="70"/>
+      <circle cx="-318.0" cy="0.0" r="70"/>
+      <circle cx="-293.8" cy="-121.7" r="70"/>
+      <circle cx="-224.9" cy="-224.9" r="70"/>
+      <circle cx="-121.7" cy="-293.8" r="70"/>
+    </g>
+    <g stroke="#B9801F" stroke-width="14" stroke-linecap="round">
+      <path d="M0 -268V-372" transform="rotate(11.25)"/>
+      <path d="M0 -268V-372" transform="rotate(33.75)"/>
+      <path d="M0 -268V-372" transform="rotate(56.25)"/>
+      <path d="M0 -268V-372" transform="rotate(78.75)"/>
+      <path d="M0 -268V-372" transform="rotate(101.25)"/>
+      <path d="M0 -268V-372" transform="rotate(123.75)"/>
+      <path d="M0 -268V-372" transform="rotate(146.25)"/>
+      <path d="M0 -268V-372" transform="rotate(168.75)"/>
+      <path d="M0 -268V-372" transform="rotate(191.25)"/>
+      <path d="M0 -268V-372" transform="rotate(213.75)"/>
+      <path d="M0 -268V-372" transform="rotate(236.25)"/>
+      <path d="M0 -268V-372" transform="rotate(258.75)"/>
+      <path d="M0 -268V-372" transform="rotate(281.25)"/>
+      <path d="M0 -268V-372" transform="rotate(303.75)"/>
+      <path d="M0 -268V-372" transform="rotate(326.25)"/>
+      <path d="M0 -268V-372" transform="rotate(348.75)"/>
+    </g>
+    <circle r="272" fill="#A9701A"/>
+    <circle r="256" fill="url(#jam)"/>
+    <path d="M-206 -74A219 219 0 0 1 -42 -214" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="26" stroke-linecap="round"/>
+    <use href="#bolt" fill="#5A0A24" stroke="#5A0A24" opacity=".55" transform="translate(0 16)"/>
+    <use href="#bolt" fill="#FFF4D6" stroke="#FFF4D6"/>
+  </g>
+</svg>

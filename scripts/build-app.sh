@@ -18,6 +18,8 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 [ -n "$NOTARIZE" ] && [ "$SIGN_IDENTITY" = - ] && { echo "--notarize needs a Developer ID Application identity" >&2; exit 1; }
 VERSION="${1:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.0)}"
 VERSION="${VERSION#v}"
+# CFBundleVersion must be plain numbers; a development build's version is "0.2.1-5-gabc1234-dirty".
+BUILD=$(grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$VERSION" || echo 0.0.0)
 
 APP=dist/TartRunner.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"/{bin,vm,mcp}
@@ -31,6 +33,7 @@ install -m 755 vm/rosetta-setup.sh "$R/vm/rosetta-setup.sh"
 install -m 755 mcp/server.py "$R/mcp/server.py"
 install -m 644 config.example LICENSE "$R/"
 install -m 644 docs/assets/lettermark.svg "$R/lettermark.svg"   # brand mark for the menu panel
+install -m 644 menubar/icon/AppIcon.icns menubar/icon/Assets.car "$R/"   # app icon, made by scripts/make-icon.swift
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,7 +45,16 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>TartRunner</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 A.J. Brown. MIT License.</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>LSUIElement</key><true/>
