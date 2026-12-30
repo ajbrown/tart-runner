@@ -1,4 +1,4 @@
-# tart-runner
+# <img src="docs/assets/app-icon.png" alt="" width="40" align="top"> tart-runner
 
 **[Website and docs](https://ajbrown.github.io/tart-runner/)**
 
@@ -71,6 +71,8 @@ tart-runner start
 scripts/build-app.sh --zip 1.2.3        # dist/TartRunner-1.2.3.zip and its .sha256
 scripts/build-app.sh --notarize 1.2.3   # also notarize with Apple and staple the ticket (release builds)
 ```
+
+The app icon is drawn in `menubar/icon/AppIcon.svg`. After editing it, run `swift scripts/make-icon.swift` (needs Xcode) and commit the regenerated files; the build only copies them.
 
 `build-app.sh` signs with the first **Developer ID Application** identity in your keychain, using hardened runtime and a secure timestamp. Set `SIGN_IDENTITY` to choose one. Without an identity it signs ad-hoc, which works locally, but Gatekeeper blocks downloaded copies. `--notarize` needs a notarytool keychain profile, `tart-runner` by default (override with `NOTARY_PROFILE`). Create it once:
 
